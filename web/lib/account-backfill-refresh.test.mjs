@@ -96,5 +96,5 @@ test('diagnosis heartbeat updates the rendered hint, visibility and administrato
 test('manual retry refreshes diagnosis and failed checks are visible', () => {
   assert.match(page, /const retry = useCallback\([\s\S]*?if \(isAdmin\) void reloadBackfill\(\)/);
   assert.match(page, /Object\.keys\(backfillErrors\)\.length/);
-  assert.match(page, /backfill: isAdmin \? \(\) => logApi\.accountBackfill\(\)/);
+  assert.match(page, /backfill: isAdmin && platform === 'wb' \? \(\) => logApi\.accountBackfill\(\)/);
 });

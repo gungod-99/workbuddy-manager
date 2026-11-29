@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from server import config, db
-from server.routers import anthropic, responses
+from server.routers import anthropic, gateway, responses
 from server.services import codearts
 from server.tests.test_codearts_platform import context, create, request_body
 
@@ -93,7 +93,8 @@ def test_ca_comments_survive_translation_without_changing_model_events(
         context, monkeypatch, route, selected, fragmented):
     clock = [0]
     module = responses if route == '/v1/responses' else anthropic
-    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(module, 'time', SimpleNamespace(
+        time=lambda: clock[0], monotonic=lambda: clock[0]))
     model = 'codearts/model-a' if selected == 'ca' else 'glm-5.2'
     content = {'id': 'chatcmpl-comments', 'model': model, 'choices': [
         {'index': 0, 'delta': {'content': 'hello'}, 'finish_reason': None}]}
@@ -154,5 +155,145 @@ def test_ca_comments_survive_translation_without_changing_model_events(
     log = db.query_one('SELECT * FROM request_logs WHERE key_id=? ORDER BY id DESC LIMIT 1',
                        (key['id'],))
     assert log['first_token_ms'] == 20000
+    assert log['first_frame_ms'] == 20000
     assert log['prompt_tokens'] == 2 and log['completion_tokens'] == 3
     assert log['latency_ms'] == 40000
+
+
+STREAM_ROUTES = ['/v1/chat/completions', '/v2/chat/completions',
+                 '/v1/responses', '/v1/messages']
+
+
+def _timed_stream(context, monkeypatch, route, selected, frames):
+    """Advance only the router clock; no real waiting or global clock patching."""
+    clock = [0]
+    module = (responses if route == '/v1/responses' else
+              anthropic if route == '/v1/messages' else gateway)
+    monkeypatch.setattr(module, 'time', SimpleNamespace(
+        time=lambda: clock[0], monotonic=lambda: clock[0]))
+
+    class Stream(httpx.AsyncByteStream):
+        closed = False
+        delivered = 0
+
+        async def __aiter__(self):
+            for at, frame in frames:
+                clock[0] = at
+                self.delivered += 1
+                yield frame
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Stream()
+
+    def reply(request):
+        assert request.url.path in ('/v1/chat/completions', '/v2/chat/completions')
+        return httpx.Response(200, stream=stream,
+                              headers={'content-type': 'text/event-stream'})
+
+    monkeypatch.setattr(config, 'http_client', lambda *a, **kw:
+                        httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False))
+    key = create(context['client'], selected)
+    model = 'codearts/model-a' if selected == 'ca' else 'glm-5.2'
+    result = context['client'].post(route, json=request_body(model, route, stream=True),
+                                    headers={'Authorization': 'Bearer ' + key['key']})
+    assert result.status_code == 200, result.text
+    assert stream.closed
+    log = db.query_one('SELECT * FROM request_logs WHERE key_id=? ORDER BY id DESC LIMIT 1',
+                       (key['id'],))
+    return result, log, stream
+
+
+def _successful_tail(at):
+    def frame(delta, finish=None, usage=None):
+        value = {'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
+        if usage is not None:
+            value['usage'] = usage
+        return ('data: ' + json.dumps(value) + '\n\n').encode()
+
+    return [
+        (at, frame({'role': 'assistant'})),
+        (at + 1, frame({'content': 'ready'})),
+        (at + 2, frame({}, 'stop', {'prompt_tokens': 2, 'completion_tokens': 3,
+                                    'total_tokens': 5})),
+        (at + 3, b'data: [DONE]\n\n'),
+    ]
+
+
+def _assert_successful_terminal(result, route):
+    assert 'upstream idle' not in result.text
+    if route in ('/v1/chat/completions', '/v2/chat/completions'):
+        assert result.text.count('data: [DONE]') == 1
+        assert 'ready' in result.text
+        return
+    events = [json.loads(line[5:]) for line in result.text.splitlines()
+              if line.startswith('data:')]
+    kinds = [event['type'] for event in events]
+    if route == '/v1/responses':
+        assert kinds.count('response.completed') == 1
+        assert 'response.failed' not in kinds
+        terminal = next(event for event in events if event['type'] == 'response.completed')
+        assert terminal['response']['usage']['total_tokens'] == 5
+    else:
+        assert kinds.count('message_stop') == 1
+        assert 'error' not in kinds
+        assert next(event for event in events if event['type'] == 'message_delta')['usage']['output_tokens'] == 3
+
+
+@pytest.mark.parametrize('route', STREAM_ROUTES)
+def test_ca_slow_first_model_event_uses_ca_idle_budget(context, monkeypatch, route):
+    monkeypatch.setattr(config, 'STREAM_IDLE_TIMEOUT', 120)
+    monkeypatch.setattr(config, 'CODEARTS_TIMEOUT', 600)
+    # A 15-second heartbeat starts immediately. Waiting for the model crosses
+    # WB's 120-second budget, but remains within CA's 600-second allowance.
+    heartbeats = [(at, b': keep-alive\n\n') for at in range(0, 181, 15)]
+    result, log, stream = _timed_stream(context, monkeypatch, route, 'ca',
+                                      heartbeats + _successful_tail(185))
+    _assert_successful_terminal(result, route)
+    assert not log['error']
+    assert log['first_frame_ms'] == 185000
+    assert log['first_token_ms'] == 186000
+    assert log['prompt_tokens'] == 2 and log['completion_tokens'] == 3
+    assert log['latency_ms'] == 188000
+    assert result.text.startswith(': keep-alive\n\n')
+    assert stream.delivered == len(heartbeats) + 4
+
+
+@pytest.mark.parametrize('route', STREAM_ROUTES)
+@pytest.mark.parametrize('selected,limit', [('wb', 120), ('ca', 600)])
+def test_heartbeats_do_not_extend_platform_content_idle_limit(
+        context, monkeypatch, route, selected, limit):
+    monkeypatch.setattr(config, 'STREAM_IDLE_TIMEOUT', 120)
+    monkeypatch.setattr(config, 'CODEARTS_TIMEOUT', 600)
+    heartbeats = [(at, b': keep-alive\n\n') for at in range(0, limit + 16, 15)]
+    result, log, stream = _timed_stream(context, monkeypatch, route, selected,
+                                      heartbeats + _successful_tail(limit + 30))
+    assert log['error'] == 'upstream idle for %ds without content' % limit
+    assert log['first_frame_ms'] is None and log['first_token_ms'] is None
+    assert stream.delivered == len(heartbeats)
+    assert 'ready' not in result.text
+    if route in ('/v1/chat/completions', '/v2/chat/completions'):
+        assert '[DONE]' not in result.text
+    elif route == '/v1/responses':
+        assert result.text.count('event: response.failed') == 1
+        assert 'event: response.completed' not in result.text
+    else:
+        assert result.text.count('event: error') == 1
+        assert result.text.count('event: message_stop') == 1
+        assert result.text.index('event: error') < result.text.index('event: message_stop')
+
+
+@pytest.mark.parametrize('route', STREAM_ROUTES)
+@pytest.mark.parametrize('selected', ['wb', 'ca'])
+def test_zero_stream_idle_timeout_disables_watchdog_for_both_platforms(
+        context, monkeypatch, route, selected):
+    monkeypatch.setattr(config, 'STREAM_IDLE_TIMEOUT', 0)
+    monkeypatch.setattr(config, 'CODEARTS_TIMEOUT', 600)
+    heartbeats = [(at, b': keep-alive\n\n') for at in range(0, 721, 15)]
+    result, log, _ = _timed_stream(context, monkeypatch, route, selected,
+                                 heartbeats + _successful_tail(725))
+    _assert_successful_terminal(result, route)
+    assert not log['error']
+    assert log['first_frame_ms'] == 725000
+    assert log['first_token_ms'] == 726000

@@ -28,11 +28,14 @@ import {
   accountKey,
   availabilityGroup,
   availabilityGroupLabelKey,
+  availabilityLabelKey,
   availabilityOf,
   degradedCount,
   interleave,
+  isAccountBanned,
   mergePoolStatus,
   modelLimitEnd,
+  needsRelogin,
   poolTotals,
   rateLimitedModels,
   tagGroup,
@@ -96,6 +99,82 @@ check(
   '上游连上了但池里没这个号 → 才是真的「未加载」',
   availabilityOf(mergePoolStatus([acct('a.json', 'u1')], status([]))[0]),
   'notLoaded',
+);
+console.log('登录态失效标记（issue #490）：需重登优先于「在线」');
+check(
+  '带 needs_relogin → 分档是「需重登」而不是「在线」',
+  availabilityOf({uid: 'u1', file: 'a.json', in_pool: true, needs_relogin: true}),
+  'needsRelogin',
+);
+check(
+  'needs_relogin 归入「需要注意」分组',
+  availabilityGroup('needsRelogin'),
+  'attention',
+);
+console.log('封禁与重登标记并存：保留封禁状态，不能进入重新扫码队列');
+const bannedWithRelogin = acct('banned.json', 'banned', {
+  disabled: true,
+  disabled_reason: 'account banned by upstream (request illegal, code 11140, http 403), re-login required',
+  needs_relogin: true,
+});
+const mergedBanned = mergePoolStatus([bannedWithRelogin], {
+  connected: true,
+  accounts: [{
+    uid: 'banned', healthy: false, disabled: true,
+    disabled_reason: bannedWithRelogin.disabled_reason,
+  }],
+})[0];
+check(
+  '池状态合并保留重登标记，但真实 11140 封禁仍显示封禁并排除重登队列',
+  {
+    needs_relogin: mergedBanned.needs_relogin,
+    banned: isAccountBanned(mergedBanned),
+    tier: availabilityOf(mergedBanned),
+    label: availabilityLabelKey(availabilityOf(mergedBanned), mergedBanned),
+    relogin: needsRelogin(mergedBanned),
+  },
+  {
+    needs_relogin: true, banned: true, tier: 'disabled',
+    label: 'accounts.badgeBanned', relogin: false,
+  },
+);
+check(
+  '中文封禁原因与 billing 重登标记并存也不能加入重登队列',
+  [availabilityOf({...bannedWithRelogin, disabled_reason: '账号存在异常行为，已被限制使用'}),
+    needsRelogin({...bannedWithRelogin, disabled_reason: '账号存在异常行为，已被限制使用'})],
+  ['disabled', false],
+);
+check(
+  '面板主动停用仍保留自身分档，真实封禁始终排除重登队列',
+  [availabilityOf({...bannedWithRelogin, disabled_by_panel: true}),
+    needsRelogin({...bannedWithRelogin, disabled_by_panel: true})],
+  ['disabledByPanel', false],
+);
+for (const reason of ['refresh token rejected (http 401)', 'token invalid, code 12153']) {
+  const ordinaryInvalid = acct('invalid.json', 'invalid', {disabled: true, disabled_reason: reason});
+  check(
+    `${reason} 维持历史禁用后的重登行为`,
+    [isAccountBanned(ordinaryInvalid), availabilityOf(ordinaryInvalid), needsRelogin(ordinaryInvalid)],
+    [false, 'disabled', true],
+  );
+  check(
+    `${reason} 带 billing 标记时显示需重登并进入重登队列`,
+    [availabilityOf({...ordinaryInvalid, needs_relogin: true}),
+      needsRelogin({...ordinaryInvalid, needs_relogin: true})],
+    ['needsRelogin', true],
+  );
+}
+check(
+  '只有 billing 重登标记的账号仍进入重登队列',
+  needsRelogin(acct('billing.json', 'billing', {needs_relogin: true})),
+  true,
+);
+const modelLimitedWithRelogin = {...bannedWithRelogin, disabled_reason: 'model rate limited, code 11140'};
+check(
+  '11140 模型限流不能误认成封禁，已有 billing 标记仍需重登',
+  [isAccountBanned(modelLimitedWithRelogin), availabilityOf(modelLimitedWithRelogin),
+    needsRelogin(modelLimitedWithRelogin)],
+  [false, 'needsRelogin', true],
 );
 check(
   '在池里 → 在线',
