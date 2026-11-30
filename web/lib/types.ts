@@ -9,6 +9,14 @@ export interface CodeArtsGroup {
   key_count: number;
 }
 
+export interface WorkBuddyGroup {
+  id: number;
+  name: string;
+  created_at: number;
+  account_count: number;
+  key_count: number;
+}
+
 export interface CodeArtsAccount {
   id: string;
   platform: 'ca';
@@ -162,6 +170,8 @@ export interface RefreshRisk {
 }
 
 export interface Account {
+  wb_group_id?: number | null;
+  wb_group_name?: string | null;
   /** 本面板记录的添加时间（Unix 秒）；旧账号/直接拷贝的文件可能未知。 */
   added_at?: number | null;
   refresh_risk?: RefreshRisk | null;
@@ -634,6 +644,7 @@ export interface UpstreamEndpoint {
 export interface ApiKey {
   platform?: Platform;
   ca_group_id?: number | null;
+  wb_group_id?: number | null;
   id: number;
   name: string;
   prefix: string;

@@ -20,7 +20,7 @@ from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
     maintenance, models,
-    playground, codearts as codearts_router,
+    playground, codearts as codearts_router, wb_groups as wb_groups_router,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
     proxies, settings, stats, system, tap as tap_router, tokens, upstreams,
     watchdog as watchdog_router,
@@ -573,6 +573,7 @@ if config.GZIP_ENABLED:
 app.include_router(auth.router)
 app.include_router(accounts.router)
 app.include_router(codearts_router.router)
+app.include_router(wb_groups_router.router)
 app.include_router(accountrisk_router.router)
 app.include_router(keys.router)
 # 红包：批量发放带额度的密钥（与密钥同属「分发」这件事，所以挨着放）

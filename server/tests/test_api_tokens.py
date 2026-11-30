@@ -325,6 +325,11 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'DELETE /api/upstreams/{upstream_id}',
         'PATCH /api/upstreams/{upstream_id}',
         'POST /api/upstreams',
+        # WB 逻辑分组改变密钥可调度的账号范围，与物理账号池配置同级。
+        'POST /api/wb/groups',
+        'PATCH /api/wb/groups/{group_id}',
+        'DELETE /api/wb/groups/{group_id}',
+        'PUT /api/wb/accounts/group',
         # 账号分组互转：把账号文件在分组的目录之间移动——等于改「这个号属于哪个
         # 池」，与删账号同级（都会改变池的构成），只对会话开放。
         'POST /api/accounts/{filename}/move',

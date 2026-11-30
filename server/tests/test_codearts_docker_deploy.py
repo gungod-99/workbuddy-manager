@@ -70,6 +70,10 @@ def test_full_compose_initializes_wb_before_starting_it_without_dependency_cycle
     assert wb['working_dir'] == '/conf'
     assert 'ports' not in wb
     assert wb['depends_on']['workbuddy-manager']['condition'] == 'service_healthy'
-    assert manager['build']['args']['UPSTREAM_IMAGE'] == wb['image']
+    assert wb['build'] == {'context': '.', 'dockerfile': 'deploy/wb/Dockerfile'}
+    assert wb['image'] == '${WB_SCOPED_UPSTREAM_IMAGE:-workbuddy2api:wb-ca}'
+    # Manager only imports compatible task scripts/config from the official image;
+    # the running WB service must be built with this branch's signed-scope patch.
+    assert manager['build']['args']['UPSTREAM_IMAGE'] == '${WB_UPSTREAM_IMAGE:-ghcr.io/ithtelab/workbuddy2api:latest}'
     assert 'workbuddy2api' not in manager['depends_on']
     assert not services['codearts2api'].get('depends_on')

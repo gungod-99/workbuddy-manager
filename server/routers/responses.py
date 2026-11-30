@@ -44,7 +44,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import codearts, platforms
+from ..services import codearts, platforms, wb_groups
 from ..services.errtext import err_text
 from ..services import tap as tap_svc
 from . import gateway
@@ -1750,10 +1750,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     try:
         up_headers = await gateway._inference_headers(key, upstream, '/v1/chat/completions',
                                                       request=request, body=body, chat_payload=payload)
-    except codearts.CodeArtsError as exc:
+    except (codearts.CodeArtsError, wb_groups.WBGroupError) as exc:
         gateway._record(key, ip, model, mapped or '', exc.status, 0, 0, 0, ua, str(exc), False,
                         account_expected=False)
-        return _failed(str(exc), exc.status, 'api_error', 'ca_group_unavailable')
+        return _failed(str(exc), exc.status, 'api_error', gateway._routing_error_code(exc))
     # 关联键：让上游的出站转储能精确对回这一轮（见 gateway 同名注释）
     # 关联键只服务抓包：关闭时不发这个头，交给上游自己按会话生成 32 位 ID。
     # 开着时也用 32 位 hex（与上游/官方客户端同形），16 位会改变出站头的形状。

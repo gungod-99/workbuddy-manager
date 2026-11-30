@@ -303,7 +303,8 @@ class FrontendContractTest(unittest.TestCase):
         seg = src[src.index('export function availabilityOf'):]
         seg = seg[:seg.index('\n}')]
         self.assertLess(seg.index("'disabledByPanel'"), seg.index("'manualDisabled'"))
-        self.assertLess(seg.index("'manualDisabled'"), seg.index("'disabled'"),
+        self.assertLess(seg.index("if (a.manual_disabled === true) return 'manualDisabled';"),
+                        seg.index("if (a.disabled === true) return 'disabled';"),
                         'manualDisabled 要在 disabled 之前判，否则被当成「系统禁用」')
 
     def test_label_and_title_keys_wired(self) -> None:

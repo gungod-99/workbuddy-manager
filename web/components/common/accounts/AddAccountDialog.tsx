@@ -14,6 +14,7 @@ import {
 } from '@/components/ui/select';
 import {accountApi, errText} from '@/lib/api';
 import {useRealm, type Realm} from '@/lib/realm-context';
+import type {WorkBuddyGroup} from '@/lib/types';
 import {Button} from '@/components/ui/button';
 import {CopyButton, ShareButton} from '@/components/ui/copy-button';
 import {
@@ -111,6 +112,9 @@ export function AddAccountDialog({
   onSuccess,
   upstreamId,
   target,
+  wbGroups,
+  wbGroupsReady = true,
+  defaultWbGroupId = null,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
@@ -119,6 +123,9 @@ export function AddAccountDialog({
   upstreamId?: number | null;
   /** 非空 = 重登这个账号（不是添加新账号）；版本以它为准 */
   target?: ReloginTarget | null;
+  wbGroups?: WorkBuddyGroup[];
+  wbGroupsReady?: boolean;
+  defaultWbGroupId?: number | null;
 }) {
   const t = useT();
   const [phase, setPhase] = useState<Phase>('setup');
@@ -131,6 +138,11 @@ export function AddAccountDialog({
   /** 国际版地区代码（如 HK）。不预选：地区属于账号归属信息，交由用户决定 */
   const [region, setRegion] = useState('');
   const [proxy, setProxy] = useState<string | undefined>(undefined);
+  const [wbGroupId, setWbGroupId] = useState<number | null>(defaultWbGroupId);
+  const hasWbGroups = wbGroups !== undefined;
+  const [groupConfirmed, setGroupConfirmed] = useState(false);
+  useEffect(() => {if (open) setWbGroupId(defaultWbGroupId);}, [open, defaultWbGroupId]);
+  useEffect(() => {setGroupConfirmed(false);}, [open, targetUid]);
   const [proxyRoutes, setProxyRoutes] = useState<string[]>([]);
   const [routesReady, setRoutesReady] = useState(false);
   const [routeError, setRouteError] = useState('');
@@ -198,6 +210,10 @@ export function AddAccountDialog({
   }, [open, targetUid, targetProxy]);
 
   const start = useCallback(async () => {
+    if (!targetUid && hasWbGroups && !wbGroupsReady) {
+      notify.err(t('wb.groups.loadFailed'));
+      return;
+    }
     stopPoll();
     const attempt = attemptRef.current;
     failsRef.current = 0;
@@ -208,7 +224,7 @@ export function AddAccountDialog({
       // region 一起发：服务端要替这张码盯着（前端被节流也不影响），而地区
       // 登记必须在落盘前完成，它那条路径读不到弹窗里的 state，只能在这里给。
       const data = await accountApi.start(realm, upstreamId, region || undefined, proxy,
-                                          target?.uid);
+                                          targetUid, !targetUid && hasWbGroups ? wbGroupId : undefined);
       if (attempt !== attemptRef.current) return;
       stateRef.current = data.state;
       setAuthUrl(data.authUrl);
@@ -327,10 +343,11 @@ export function AddAccountDialog({
       setMessage(errText(e));
     }
   }, [onOpenChange, onSuccess, stopPoll, realm, region, proxy, t, upstreamId,
-      target?.uid, target?.nickname]);
+      target?.nickname, targetUid, hasWbGroups, wbGroupsReady, wbGroupId]);
 
   useEffect(() => {
-    if (open && routesReady && routeOwnerRef.current === (target?.uid || 'new')
+    if (open && routesReady && (!hasWbGroups || !!targetUid || groupConfirmed)
+        && routeOwnerRef.current === (target?.uid || 'new')
         && proxy !== undefined && (realm !== 'global' || region)) {
       start();
     } else {
@@ -342,7 +359,7 @@ export function AddAccountDialog({
     return stopPoll;
     // 版本或地区变化时重新申请：扫码码是绑定端点的，旧码不能跨版本用
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, realm, region, upstreamId, proxy, routesReady, target?.uid]);
+  }, [open, realm, region, upstreamId, proxy, routesReady, target?.uid, hasWbGroups, wbGroupsReady, wbGroupId, groupConfirmed]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -386,6 +403,18 @@ export function AddAccountDialog({
             </div>
           )}
           {routeError && <p role="alert" className="text-xs text-destructive">{routeError}</p>}
+          {!target && wbGroups !== undefined && <div className="w-full space-y-1.5">
+            <div className="text-[11px] font-medium">{t('wb.groups.label')}</div>
+            <Select value={wbGroupId == null ? 'ungrouped' : String(wbGroupId)}
+              disabled={!wbGroupsReady || (groupConfirmed && phase !== 'error')}
+              onValueChange={(value) => {setGroupConfirmed(false); setWbGroupId(value === 'ungrouped' ? null : Number(value));}}>
+              <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('wb.groups.label')}><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="ungrouped">{t('wb.groups.ungrouped')}</SelectItem>
+                {wbGroups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <p className="text-[11px] leading-4 text-muted-foreground">{t('wb.groups.addHint')}</p>
+          </div>}
           {/* Choose the account's egress before requesting an authorization code. */}
             <div className="w-full space-y-1.5">
               <div className="text-[11px] font-medium">{t('accounts.proxyLine')}</div>
@@ -502,6 +531,9 @@ export function AddAccountDialog({
             <Button variant="outline" className="flex-1 rounded-full" onClick={() => onOpenChange(false)}>
               {t('common.cancel')}
             </Button>
+            {!target && hasWbGroups && !groupConfirmed && <Button className="flex-1 rounded-full"
+              disabled={!wbGroupsReady || !routesReady || proxy === undefined || (realm === 'global' && !region)}
+              onClick={() => setGroupConfirmed(true)}>{t('wb.groups.startLogin')}</Button>}
             {phase === 'error' && (
               <Button className="flex-1 rounded-full" onClick={start}>
                 {t('addAccount.retry')}

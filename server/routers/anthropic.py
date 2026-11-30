@@ -36,7 +36,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import codearts, platforms
+from ..services import codearts, platforms, wb_groups
 from ..services.errtext import err_text
 from ..routers.security import get_config as get_security_config
 from ..services import tap as tap_svc
@@ -1038,7 +1038,7 @@ async def messages(request: Request):
     try:
         up_headers = await gateway._inference_headers(key, upstream, '/v1/chat/completions',
                                                       request=request, body=body, chat_payload=payload)
-    except codearts.CodeArtsError as exc:
+    except (codearts.CodeArtsError, wb_groups.WBGroupError) as exc:
         gateway._record(key, ip, model, mapped or '', exc.status, 0, 0, 0, ua, str(exc), False,
                         account_expected=False)
         return _err(str(exc), exc.status, 'api_error')

@@ -107,6 +107,9 @@ jobs:
           cp -r server "$STAGE/"
           mkdir -p "$STAGE/web" && cp -r web/out "$STAGE/web/"
           cp -r deploy "$STAGE/"
+          mkdir -p "$STAGE/dev"
+          cp dev/apply_upstream_patches.py "$STAGE/dev/"
+          cp -r dev/upstream-patches "$STAGE/dev/"
           # 更新器再放一份到 server/：一键更新必然整体替换 server/，而旧版
           # 更新器可能不替换根目录 deploy/。放在 server/ 后，面板重启就能用
           # 新版更新器，不必先「更新一次才会更新更新器」（issue #240）。
@@ -170,6 +173,16 @@ jobs:
             echo "::error::包内 upstream/.upstream-id 缺失或为空；更新器无法判断是否需要同步上游。"
             exit 1
           fi
+          # Fork 发布必须把当前补丁应用到载体源码，再计算新标识；否则新 Manager
+          # 带分组字段、实际 WB 仍是旧二进制，分组请求会在能力检查时拒绝。
+          python3 dev/apply_upstream_patches.py "$STAGE/upstream"
+          python3 - "$STAGE/upstream" <<'PY'
+          from pathlib import Path
+          import sys
+          from deploy.wb.prepare_source import source_id
+          source = Path(sys.argv[1])
+          (source / '.upstream-id').write_text(source_id(source) + '\n', encoding='utf-8')
+          PY
           # 上游镜像的稳定标识随镜像 label 下发（dev.workbuddy.upstream-id）：
           # 面板读本机容器的镜像 label 即可判断「镜像部署且与本次发布同源」，
           # 不再要求镜像部署用户的磁盘上有源码目录（issue #254）。

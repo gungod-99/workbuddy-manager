@@ -5,7 +5,8 @@ import {KeyRound, Plus, Trash2, Ban, CircleCheck, Pencil, RotateCcw, Copy, Check
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
-import {keyApi, upstreamsApi, codeartsApi, errText} from '@/lib/api';
+import {keyApi, upstreamsApi, codeartsApi, workbuddyGroupsApi, errText} from '@/lib/api';
+import {isDefaultWbRuntime} from '@/lib/wb-groups';
 import {BASE_PATH} from '@/lib/base-path';
 import type {ApiKey, KeyImportResult, KeyImportStatus, UpstreamEndpoint, Platform} from '@/lib/types';
 import {copyText, fmtDateTime, fmtNumber} from '@/lib/format';
@@ -57,6 +58,7 @@ import {
 interface FormState {
   platform: Platform;
   ca_group_id: number | null;
+  wb_group_id: number | null;
   name: string;
   /** 新建：0 = 永不过期；编辑：0 = 保持当前有效期不变 */
   expiresDays: string;
@@ -72,7 +74,7 @@ interface FormState {
   dailyQuota: string;
   /** 版本归属：'cn' | 'global' | ''（不限制，仅存量密钥） */
   realm: Realm | '';
-  /** 绑定的上游（账号池分组）：null = 默认上游。见 server/upstreamsvc.py */
+  /** 绑定的上游实例：null = 默认上游。 */
   upstream_id: number | null;
   /**
    * 自定义密钥形态（issue #447）：空串 = 默认 `wbk_` + 随机串。
@@ -86,6 +88,7 @@ interface FormState {
 const emptyForm: FormState = {
   platform: 'wb',
   ca_group_id: null,
+  wb_group_id: null,
   name: '',
   expiryMode: 'keep',
   expiresDays: '0',
@@ -132,6 +135,7 @@ export default function KeysPage() {
     keys: () => keyApi.list(),
     upstreams: () => upstreamsApi.list(),
     caGroups: () => codeartsApi.groups(),
+    wbGroups: () => workbuddyGroupsApi.groups(),
   }, []);
 
   const keys: ApiKey[] = values.keys ?? EMPTY_KEYS;
@@ -156,6 +160,7 @@ export default function KeysPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<ApiKey | null>(null);
   const [form, setForm] = useState<FormState>(emptyForm);
+  const wbGroupSupported = form.platform === 'wb' && isDefaultWbRuntime(form.upstream_id, upstreams);
   const [busy, setBusy] = useState(false);
   const [issued, setIssued] = useState<string | null>(null);
   /**
@@ -258,6 +263,7 @@ export default function KeysPage() {
     setForm({
       platform: k.platform || 'wb',
       ca_group_id: k.ca_group_id ?? null,
+      wb_group_id: k.wb_group_id ?? null,
       name: k.name,
       // 默认不改动有效期；要续期/取消过期需显式选择
       expiryMode: 'keep',
@@ -281,8 +287,20 @@ export default function KeysPage() {
     // 同步锁：必须在任何 await / setState 之前判断并置位。
     // 只看 `busy` 不够——那个状态要等重渲染才生效，连点会漏过去。
     if (submitting.current) return;
+    if (form.platform === 'wb' && (errors.upstreams || !values.upstreams)) {
+      notify.err(t('keys.upstreamsFailed'));
+      return;
+    }
     if (form.platform === 'ca' && (errors.caGroups || !values.caGroups)) {
       notify.err(t('ca.groups.loadFailed'));
+      return;
+    }
+    if (wbGroupSupported && (errors.wbGroups || !values.wbGroups)) {
+      notify.err(t('wb.groups.loadFailed'));
+      return;
+    }
+    if (form.platform === 'wb' && form.wb_group_id != null && !wbGroupSupported) {
+      notify.err(t('wb.groups.defaultOnly'));
       return;
     }
     if (!form.name.trim()) {
@@ -311,6 +329,7 @@ export default function KeysPage() {
         // issue #191）：那是明确的意图，不能被页面版本覆盖掉。
         platform: form.platform,
         ca_group_id: form.platform === 'ca' ? form.ca_group_id : null,
+        wb_group_id: wbGroupSupported ? form.wb_group_id : null,
         realm: form.platform === 'ca' ? '' : editing || form.realm === '' ? form.realm : realm,
         // 绑定上游（多上游 / 分组隔离）：null = 默认上游，照传——
         // 后端以它区分「显式改回默认上游」与「本次没提交该字段」（PATCH 语义）。
@@ -682,6 +701,9 @@ export default function KeysPage() {
                     {k.platform === 'ca' && <Badge variant="secondary" className="mt-1 rounded-full text-[10px]">
                       {k.ca_group_id == null ? t('ca.groups.unrestricted') : values.caGroups?.groups.find((group) => group.id === k.ca_group_id)?.name ?? `#${k.ca_group_id}`}
                     </Badge>}
+                    {(k.platform || 'wb') === 'wb' && <Badge variant="secondary" className="mt-1 rounded-full text-[10px]">
+                      {k.wb_group_id == null ? t('wb.groups.unrestricted') : values.wbGroups?.groups.find((group) => group.id === k.wb_group_id)?.name ?? `#${k.wb_group_id}`}
+                    </Badge>}
                     {/* 只标「绑定了上游」的行：默认上游是绝大多数，每行都标等于没标，
                         有值才说明这把钥匙走的是另一个账号池（见 server/upstreamsvc.py） */}
                     {k.upstream_id ? (
@@ -1013,7 +1035,7 @@ export default function KeysPage() {
                 <Select value={form.platform} onValueChange={(value) => {
                   const next = value as Platform;
                   setForm({...form, platform: next, realm: next === 'ca' ? '' : realm,
-                    upstream_id: null, ca_group_id: null, models: ''});
+                    upstream_id: null, ca_group_id: null, wb_group_id: null, models: ''});
                   setUnknownModels(null);
                 }}>
                   <SelectTrigger aria-label={t('platform.select')}><SelectValue /></SelectTrigger>
@@ -1104,7 +1126,8 @@ export default function KeysPage() {
                 <Select
                   value={form.upstream_id == null ? '__default__' : String(form.upstream_id)}
                   onValueChange={(v) =>
-                    setForm({...form, upstream_id: v === '__default__' ? null : Number(v)})
+                    setForm({...form, upstream_id: v === '__default__' ? null : Number(v),
+                      wb_group_id: isDefaultWbRuntime(v === '__default__' ? null : Number(v), upstreams) ? form.wb_group_id : null})
                   }
                 >
                   <SelectTrigger aria-label={t('keys.upstreamLabel')}>
@@ -1114,6 +1137,7 @@ export default function KeysPage() {
                     <SelectItem value="__default__">{t(form.platform === 'ca' ? 'ca.upstreamDefault' : 'keys.upstreamDefault')}</SelectItem>
                     {upstreams
                       .filter((u) => !u.is_default && u.id != null && (u.platform || 'wb') === form.platform)
+                      .filter((u) => form.platform !== 'wb' || u.id === form.upstream_id || !isDefaultWbRuntime(u.id, upstreams))
                       .map((u) => (
                         <SelectItem key={u.id} value={String(u.id)}>
                           {u.enabled ? u.name : `${u.name}${t('keys.upstreamDisabledSuffix')}`}
@@ -1135,6 +1159,21 @@ export default function KeysPage() {
                   </SelectContent></Select>
                 <p className="text-[11px] leading-5 text-muted-foreground">{t('ca.groups.keyHint')}</p>
                 {!!errors.caGroups && <LoadError message={t('ca.groups.loadFailed')} onRetry={reload} />}
+              </div>}
+              {form.platform === 'wb' && <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">{t('wb.groups.keyLabel')}</Label>
+                <Select value={form.wb_group_id == null ? '__all__' : String(form.wb_group_id)}
+                  disabled={!wbGroupSupported || !!errors.wbGroups || !values.wbGroups}
+                  onValueChange={(value) => setForm({...form, wb_group_id: value === '__all__' ? null : Number(value)})}>
+                  <SelectTrigger aria-label={t('wb.groups.keyLabel')}><SelectValue /></SelectTrigger>
+                  <SelectContent><SelectItem value="__all__">{t('wb.groups.unrestricted')}</SelectItem>
+                    {form.wb_group_id != null && !values.wbGroups?.groups.some((group) => group.id === form.wb_group_id)
+                      && <SelectItem value={String(form.wb_group_id)} disabled>#{form.wb_group_id}</SelectItem>}
+                    {values.wbGroups?.groups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] leading-5 text-muted-foreground">{t(wbGroupSupported ? 'wb.groups.keyHint' : 'wb.groups.defaultOnly')}</p>
+                {!!errors.wbGroups && wbGroupSupported && <LoadError message={t('wb.groups.loadFailed')} onRetry={reload} />}
               </div>}
               {/* 密钥形态（issue #447）：只在新建时出现 —— 创建后换 token 等于换
                   一把密钥，已有客户端的配置会立刻失效，不该提供入口。

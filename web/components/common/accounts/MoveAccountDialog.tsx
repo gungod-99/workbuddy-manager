@@ -69,7 +69,7 @@ export function MoveAccountDialog({
     setBusy(true);
     try {
       const r = await accountApi.move(account.file, toId, fromGroupId);
-      notify.ok(t('accounts.moved', {name: r.to.name}));
+      notify.ok(t('wb.instances.moved', {name: r.to.name}));
       onOpenChange(false);
       onMoved?.();
     } catch (e) {
@@ -89,8 +89,8 @@ export function MoveAccountDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[420px]" showCloseButton>
         <DialogHeader>
-          <DialogTitle>{t('accounts.moveTitle', {name: accountName})}</DialogTitle>
-          <DialogDescription>{t('accounts.moveDesc')}</DialogDescription>
+          <DialogTitle>{t('wb.instances.moveTitle', {name: accountName})}</DialogTitle>
+          <DialogDescription>{t('wb.instances.moveHint')}</DialogDescription>
         </DialogHeader>
         {/* 布局类写在 Body **里面**这层：DialogBody 的 className 落在 ScrollArea
             的 Root 上，写在那儿内层字段拿不到（见 DialogBody 的注释）。 */}
@@ -98,11 +98,11 @@ export function MoveAccountDialog({
           <div className="px-6 pb-2">
             <div className="space-y-1.5">
               <Label className="text-[11px] text-muted-foreground">
-                {t('accounts.moveTargetLabel')}
+                {t('wb.instances.moveTarget')}
               </Label>
               <Select value={target} onValueChange={setTarget}>
-                <SelectTrigger aria-label={t('accounts.moveTargetLabel')}>
-                  <SelectValue placeholder={t('accounts.movePick')} />
+                <SelectTrigger aria-label={t('wb.instances.moveTarget')}>
+                  <SelectValue placeholder={t('wb.instances.movePick')} />
                 </SelectTrigger>
                 <SelectContent>
                   {candidates.map((g) => {
@@ -110,7 +110,7 @@ export function MoveAccountDialog({
                     const value = g.is_default ? DEFAULT_VALUE : String(g.id);
                     return (
                       <SelectItem key={value} value={value} disabled={!canMove}>
-                        {(g.is_default ? t('accounts.groupDefault') : g.name)
+                        {(g.is_default ? t('wb.instances.default') : g.name)
                           + (canMove ? '' : t('accounts.moveNoDirSuffix'))}
                       </SelectItem>
                     );

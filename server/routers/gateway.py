@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import modelcatalog, modelmap, platforms, proxyroutes, codearts, codearts_groups, tap as tap_svc
+from ..services import modelcatalog, modelmap, platforms, proxyroutes, codearts, codearts_groups, wb_groups, tap as tap_svc
 from ..services.errtext import err_text
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
@@ -846,13 +846,24 @@ def _upstream_headers(upstream: dict | None = None) -> dict:
     return headers
 
 
+async def _request_headers(key: dict | None, upstream: dict, path: str, *, method: str = 'POST') -> dict:
+    headers = _upstream_headers(upstream)
+    if platforms.key_platform(key) == 'wb' and (key or {}).get('wb_group_id') is not None:
+        headers.update(await wb_groups.routing_headers(key, upstream, path, method=method))
+    return headers
+
+
 async def _inference_headers(key: dict | None, upstream: dict, path: str, *, request: object = None,
                              body: object = None, chat_payload: object = None) -> dict:
-    headers = _upstream_headers(upstream)
+    headers = await _request_headers(key, upstream, path)
     if platforms.key_platform(key) == 'ca':
         headers.update(await codearts_groups.routing_headers(key, upstream, path, request=request,
                                                             body=body, chat_payload=chat_payload))
     return headers
+
+
+def _routing_error_code(exc: Exception) -> str:
+    return 'wb_group_unavailable' if isinstance(exc, wb_groups.WBGroupError) else 'ca_group_unavailable'
 
 
 def _inference_timeout(upstream: dict) -> int:
@@ -1086,9 +1097,10 @@ async def list_models(request: Request):
         return upstream_err
     started = time.time()
     try:
+        up_headers = await _request_headers(key, upstream, '/v1/models', method='GET')
         async with config.http_client(30, connect=3) as client:
             resp = await client.get(f'{upstream["base_url"]}/v1/models',
-                                    headers=_upstream_headers(upstream))
+                                    headers=up_headers)
         latency = int((time.time() - started) * 1000)
         _record(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
         payload = _scope_models(resp.json(), key)
@@ -1108,6 +1120,10 @@ async def list_models(request: Request):
         if request.headers.get('anthropic-version'):
             payload = _as_anthropic_models(payload)
         return JSONResponse(payload, status_code=resp.status_code)
+    except wb_groups.WBGroupError as exc:
+        _record(key, ip, '', '', exc.status, 0, 0, 0, request.headers.get('user-agent'), str(exc),
+                False, account_expected=False)
+        return _oai_error(str(exc), exc.status, 'api_error', 'wb_group_unavailable')
     except Exception as exc:  # noqa: BLE001
         latency = int((time.time() - started) * 1000)
         _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
@@ -1243,7 +1259,9 @@ async def _drop_models_outside_catalog(payload: object, key: dict | None) -> obj
     是上游回退）。**只有来源是腾讯时才裁**：上游回退本身就是同一份旧表，
     拿它裁等于没裁。超时/异常一律放弃裁剪，不能因为目录取不到就把列表清空。
     """
-    if not isinstance(payload, dict):
+    # A grouped runtime response is already account-scoped. The shared Tencent
+    # catalog can use credentials from outside this key's allowed account set.
+    if (key or {}).get('wb_group_id') is not None or not isinstance(payload, dict):
         return payload
     realm = keysvc._norm_realm((key or {}).get('realm'))
     # 未限定版本的密钥同样要裁（issue #407）：它看到的是上游全部条目，下架模型
@@ -1450,10 +1468,10 @@ async def _chat(request: Request, upstream_path: str):
     try:
         up_headers = await _inference_headers(key, upstream, upstream_path, request=request,
                                               body=body, chat_payload=body)
-    except codearts.CodeArtsError as exc:
+    except (codearts.CodeArtsError, wb_groups.WBGroupError) as exc:
         _record(key, ip, requested_model or '', mapped or '', exc.status, 0, 0, 0, ua,
                 str(exc), False, account_expected=False)
-        return _oai_error(str(exc), exc.status, 'api_error', 'ca_group_unavailable')
+        return _oai_error(str(exc), exc.status, 'api_error', _routing_error_code(exc))
     # 关联键：上游开启出站转储后，会把「它发往腾讯」的请求 / 响应按这个头落两行，
     # 管理端的「腾讯视角」据此精确对回这一轮（不靠时间窗猜）。
     # 关联键只服务抓包：关闭时不发这个头，交给上游自己按会话生成 32 位 ID。
@@ -1796,7 +1814,11 @@ async def tools_search(request: Request):
     if upstream_err:
         return upstream_err
     url = f'{upstream["base_url"]}{SEARCH_UPSTREAM_PATH}'
-    up_headers = _upstream_headers(upstream)
+    try:
+        up_headers = await _request_headers(key, upstream, SEARCH_UPSTREAM_PATH)
+    except wb_groups.WBGroupError as exc:
+        _record(key, ip, '', '', exc.status, 0, 0, 0, ua, str(exc), False, account_expected=False)
+        return _oai_error(str(exc), exc.status, 'api_error', 'wb_group_unavailable')
     # 出站转储关联键：与 chat 同协议（上游开启转储后按它落两行，双视角对回）。
     trace_id = uuid.uuid4().hex if tap_svc.enabled() else None
     if trace_id:

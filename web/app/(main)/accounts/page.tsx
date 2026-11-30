@@ -29,13 +29,14 @@ import {
   Scale,
   ListX,
   FolderInput,
-  TriangleAlert,
+  FolderCog,
   ScanSearch,
 } from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
-import {accountApi, upstreamApi, upstreamsApi, errText} from '@/lib/api';
+import {accountApi, upstreamApi, upstreamsApi, workbuddyGroupsApi, errText} from '@/lib/api';
+import {isDefaultWbRuntime, matchesWbGroup, runWbAccountBatch, type WorkBuddyGroupFilter} from '@/lib/wb-groups';
 import type {
   Account,
   CreditExpiry,
@@ -85,6 +86,7 @@ import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog'
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
+import {WorkBuddyGroupsDialog} from '@/components/common/accounts/WorkBuddyGroupsDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
 import {AccountModelLimitsDialog} from '@/components/common/accounts/AccountModelLimitsDialog';
 import {AccountTaskDialog} from '@/components/common/accounts/AccountTaskDialog';
@@ -237,6 +239,11 @@ function WorkBuddyAccounts() {
    */
   const [groupId, setGroupId] = useState<number | null>(null);
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const [wbGroupsOpen, setWbGroupsOpen] = useState(false);
+  const [wbGroupFilter, setWbGroupFilter] = useState<WorkBuddyGroupFilter>('all');
+  const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set());
+  const [assigningGroup, setAssigningGroup] = useState(false);
+  const groupAssignmentLock = useRef(false);
   const [moveTarget, setMoveTarget] = useState<Account | null>(null);
   const [checkinAllBusy, setCheckinAllBusy] = useState(false);
   /** 每个账号积分是实时查询还是命中缓存（含缓存已存在秒数） */
@@ -292,11 +299,30 @@ function WorkBuddyAccounts() {
    * 打不开的分组里。同理它也单独承担自己的失败，不把账号列表拖成错误态。
    */
   const groupList = useAsyncAll({groups: () => upstreamsApi.list('wb')}, []);
+  const wbGroupList = useAsyncAll({groups: () => workbuddyGroupsApi.groups()}, []);
 
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
   const groups: UpstreamEndpoint[] = groupList.values.groups?.items || [];
+  const wbGroups = useMemo(() => wbGroupList.values.groups?.groups ?? [], [wbGroupList.values.groups]);
+  const reloadPoolStatus = poolStatus.reload;
+  const reloadUpstreams = groupList.reload;
+  const reloadWbGroups = wbGroupList.reload;
+  const logicalGroupsEnabled = isDefaultWbRuntime(groupId, groups);
+  const logicalGroupsReady = !!wbGroupList.values.groups && !wbGroupList.errors.groups;
+  const defaultGroupId = logicalGroupsEnabled && /^\d+$/.test(wbGroupFilter) ? Number(wbGroupFilter) : null;
+  const operationAccounts = useMemo(() => (accounts ?? []).filter((account) => (account.realm ?? 'cn') === realm
+    && (!logicalGroupsEnabled || matchesWbGroup(account, wbGroupFilter))),
+  [accounts, realm, logicalGroupsEnabled, wbGroupFilter]);
+  useEffect(() => {
+    setSelectedUids(new Set());
+    setWbGroupFilter('all');
+  }, [groupId, realm]);
+  useEffect(() => {
+    if (logicalGroupsReady && /^\d+$/.test(wbGroupFilter)
+      && !wbGroups.some((group) => group.id === Number(wbGroupFilter))) setWbGroupFilter('all');
+  }, [logicalGroupsReady, wbGroups, wbGroupFilter]);
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
    * 与账号池同一次响应，所以直接从它派生，不再单独存一份（少一处会不同步的状态）。
@@ -317,9 +343,9 @@ function WorkBuddyAccounts() {
    * 移分组…），它们要能区分「写失败」与「写成功但列表没刷上」，后者绝不能报成前者。
    */
   const reloadAll = useCallback(async () => {
-    const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
-    return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+    const [a, b, c, d] = await Promise.all([reload(), reloadPoolStatus(), reloadUpstreams(), reloadWbGroups()]);
+    return a && b && c && d;
+  }, [reload, reloadPoolStatus, reloadUpstreams, reloadWbGroups]);
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
@@ -363,8 +389,8 @@ function WorkBuddyAccounts() {
   // 心跳同时刷**上游状态**（poolStatus）：只刷账号池的话，页头那组「可用 / 冷却」
   // 会停在进页面那一刻；账号行内的冷却来自 pool 的合并结果，本来就会刷。
   const heartbeatReload = useCallback(
-    () => { void reload(); void poolStatus.reload(); },
-    [reload, poolStatus.reload]);
+    () => { void reload(); void reloadPoolStatus(); },
+    [reload, reloadPoolStatus]);
   useHeartbeat(heartbeatReload, 30000);
 
   /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
@@ -372,6 +398,24 @@ function WorkBuddyAccounts() {
   const refreshCredits = useCallback(async () => {
     setCreditsBusy(true);
     try {
+      if (logicalGroupsEnabled && wbGroupFilter !== 'all') {
+        const results = await runWbAccountBatch(operationAccounts,
+          (account) => accountApi.refreshCredits(true, groupId, account.file));
+        const values: Record<string, number> = {}, metadata: Record<string, CreditsMeta> = {};
+        let succeeded = 0;
+        for (const result of results) {
+          if (!result.ok) continue;
+          succeeded += result.value.succeeded;
+          Object.assign(values, Object.fromEntries(Object.entries(result.value.credits)
+            .filter(([, value]) => typeof value === 'number')));
+          Object.assign(metadata, result.value.meta ?? {});
+        }
+        setLiveCredits((previous) => ({...previous, ...values}));
+        setCreditsMeta((previous) => ({...previous, ...metadata}));
+        const message = t('wb.groups.batchResult', {ok: succeeded, total: results.length});
+        if (succeeded === results.length) notify.ok(message); else notify.warn(message);
+        return;
+      }
       const r = await accountApi.refreshCredits(true, groupId);
       setLiveCredits(
         Object.fromEntries(
@@ -389,7 +433,7 @@ function WorkBuddyAccounts() {
     } finally {
       setCreditsBusy(false);
     }
-  }, [groupId]);
+  }, [groupId, logicalGroupsEnabled, wbGroupFilter, operationAccounts, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
@@ -420,6 +464,15 @@ function WorkBuddyAccounts() {
   const refreshAllTokens = useCallback(async () => {
     setRefreshTokensBusy(true);
     try {
+      if (logicalGroupsEnabled && wbGroupFilter !== 'all') {
+        const results = await runWbAccountBatch(operationAccounts,
+          (account) => accountApi.refresh(account.file, groupId));
+        const succeeded = results.filter((result) => result.ok && result.value.ok).length;
+        const message = t('wb.groups.batchResult', {ok: succeeded, total: results.length});
+        if (succeeded === results.length) notify.ok(message); else notify.warn(message);
+        await reloadAll();
+        return;
+      }
       const r = await accountApi.refreshAllTokens(groupId);
       if (r.succeeded === r.total) {
         notify.ok(
@@ -438,12 +491,23 @@ function WorkBuddyAccounts() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, logicalGroupsEnabled, wbGroupFilter, operationAccounts, t]);
 
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
     setCheckinAllBusy(true);
     try {
+      if (logicalGroupsEnabled && wbGroupFilter !== 'all') {
+        const targets = operationAccounts.filter((account) => (account.realm ?? 'cn') === 'cn'
+          && !account.disabled_by_panel && !account.skip_tasks && account.checkin_today == null);
+        const results = await runWbAccountBatch(targets,
+          (account) => accountApi.checkin(account.file, groupId));
+        const succeeded = results.filter((result) => result.ok && (result.value.code === 0 || result.value.already)).length;
+        const message = t('wb.groups.batchResult', {ok: succeeded, total: results.length});
+        if (succeeded === results.length) notify.ok(message); else notify.warn(message);
+        await reloadAll();
+        return;
+      }
       const r = await accountApi.checkinAll(groupId);
       const failed = r.total - r.succeeded;
       // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
@@ -484,7 +548,7 @@ function WorkBuddyAccounts() {
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, logicalGroupsEnabled, wbGroupFilter, operationAccounts, t]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
@@ -496,28 +560,6 @@ function WorkBuddyAccounts() {
   const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream), [accounts, upstream]);
 
   /**
-   * 当前分组是不是和默认分组**共用同一套上游实例**（地址相同）。
-   *
-   * 用户反馈（issue #94）：把账号「移动到分组」之后，切到那一组看，账号一律显示
-   * 「未加载」——在那组里新扫码加的号也一样。这不是加载失败，而是这种分组的必然
-   * 结果：面板把账号文件放进了这一组的目录，而**上游只读默认分组的账号目录**，
-   * 所以那些号根本不在池子里：转发选不中、签到也不行。
-   *
-   * 判定只看地址：地址相同 = 同一套实例（api_key 留空时后端本就沿用默认那把，
-   * 见 upstreamsvc.forward_api_key）。要真正分开账号池得在服务器上再部署一套
-   * workbuddy2api —— 面板不替用户改部署，但必须**在这里把原因说清楚**，
-   * 否则「未加载」看起来像坏了，用户会一直重扫码、重试。
-   */
-  const sharedInstance = useMemo(() => {
-    if (groupId == null) return false;             // 默认分组自己不算
-    const cur = groups.find((g) => g.id === groupId);
-    const def = groups.find((g) => g.is_default);
-    if (!cur || !def) return false;
-    const addr = String(cur.base_url || '').trim();
-    return addr !== '' && addr === String(def.base_url || '').trim();
-  }, [groupId, groups]);
-
-  /**
    * 按当前版本过滤。
    *
    * 上游是单实例双版本共存，账号池里两种账号都有；不区分的话切到国际版
@@ -525,8 +567,9 @@ function WorkBuddyAccounts() {
    * 存量账号没有 realm 字段，后端按域名回退（多为 cn），与升级前一致。
    */
   const visible = useMemo(
-    () => merged.filter((a) => (a.realm ?? 'cn') === realm),
-    [merged, realm],
+    () => merged.filter((a) => (a.realm ?? 'cn') === realm
+      && (!logicalGroupsEnabled || matchesWbGroup(a, wbGroupFilter))),
+    [merged, realm, logicalGroupsEnabled, wbGroupFilter],
   );
 
   /**
@@ -558,6 +601,7 @@ function WorkBuddyAccounts() {
       }),
     [visible, q, statusGroup, sort, sortDirection, liveCredits, manualOrder],
   );
+  const selectedVisibleUids = filtered.filter((account) => selectedUids.has(account.uid)).map((account) => account.uid);
 
   /**
    * 读回「每页多少个」偏好。读不到 / 值不合法就保持默认。
@@ -684,7 +728,7 @@ function WorkBuddyAccounts() {
 
   function handleDragPointerDown(e: React.PointerEvent, a: Account) {
     // 顺序是**所有人**看到的，所以只有管理员能改（后端同样设了管理员门槛）
-    if (!isAdmin || e.button !== 0) return;
+    if (!isAdmin || e.button !== 0 || (logicalGroupsEnabled && wbGroupFilter !== 'all')) return;
     dragPressRef.current = {
       uid: a.uid,
       x: e.clientX,
@@ -703,7 +747,8 @@ function WorkBuddyAccounts() {
 
   /** 三种「看不到账号」的原因，必须分开说——它们要用户做的事完全不同 */
   const noAccountsAtAll = merged.length === 0;
-  const noAccountsInRealm = !noAccountsAtAll && visible.length === 0;
+  const noAccountsInRealm = !noAccountsAtAll && !merged.some((account) => (account.realm ?? 'cn') === realm);
+  const noAccountsInGroup = !noAccountsAtAll && !noAccountsInRealm && visible.length === 0;
   const noMatch = visible.length > 0 && filtered.length === 0;
 
   /**
@@ -751,9 +796,10 @@ function WorkBuddyAccounts() {
         (a) =>
           (a.realm ?? 'cn') === 'cn' &&
           a.disabled_by_panel !== true &&
+          (!logicalGroupsEnabled || wbGroupFilter === 'all' || !a.skip_tasks) &&
           a.checkin_today == null,
       ).length,
-    [visible],
+    [visible, logicalGroupsEnabled, wbGroupFilter],
   );
 
   /** 可尝试重登修复的账号数，不含上游封禁。 */
@@ -839,7 +885,7 @@ function WorkBuddyAccounts() {
     if (groupId == null) return;
     try {
       await upstreamsApi.remove(groupId);
-      notify.ok(t('accounts.groupDeleted'));
+      notify.ok(t('wb.instances.deleted'));
       // 切回默认分组：`groupId` 进的是主数据的 `deps`，这一改就会自动清空重取，
       // 不需要再手工调一次（手工调反而会用**旧的** groupId 打一次废请求）。
       setGroupId(null);
@@ -1477,12 +1523,14 @@ function WorkBuddyAccounts() {
         {/* 移动到分组（多账号池）：把账号文件转移到另一个分组——凭证一个
             字节不改。只有存在「别的分组」时才显示；能不能收由后端判（目标
             没有本地账号目录会 409，弹窗里直接禁掉那些选项）。 */}
-        {isAdmin && groups.filter((g) => !g.is_default).length > 0 && (
+        {isAdmin && groups.some((group) => group.is_default
+          ? !logicalGroupsEnabled
+          : group.id !== groupId && !isDefaultWbRuntime(group.id, groups)) && (
           <Button
             variant="ghost"
             size="icon"
             className="h-7 w-7 rounded-md"
-            title={t('accounts.move')}
+            title={t('wb.instances.move')}
             disabled={busy}
             onClick={() => setMoveTarget(a)}
           >
@@ -1531,6 +1579,35 @@ function WorkBuddyAccounts() {
   }
 
   /** 头像（首字母） */
+  async function assignLogicalGroup(uids: string[], destination: number | null) {
+    if (!logicalGroupsEnabled || !logicalGroupsReady || groupAssignmentLock.current || !uids.length) return;
+    groupAssignmentLock.current = true; setAssigningGroup(true);
+    try {
+      await workbuddyGroupsApi.assignGroup(uids, destination);
+      setSelectedUids(new Set());
+      notify.ok(t('wb.groups.saved'));
+      if (!await reloadAll()) notify.warn(t('wb.groups.loadFailed'));
+    } catch (error) {notify.err(errText(error));}
+    finally {groupAssignmentLock.current = false; setAssigningGroup(false);}
+  }
+
+  function renderLogicalGroup(account: Account) {
+    if (!logicalGroupsEnabled) return null;
+    const known = account.wb_group_id == null || wbGroups.some((group) => group.id === account.wb_group_id);
+    return isAdmin ? <Select value={account.wb_group_id == null ? 'ungrouped' : String(account.wb_group_id)}
+      disabled={assigningGroup || !logicalGroupsReady} onValueChange={(value) => {
+        void assignLogicalGroup([account.uid], value === 'ungrouped' ? null : Number(value));
+      }}>
+      <SelectTrigger className="mt-1 h-7 max-w-40 rounded-full text-[10px]" aria-label={t('wb.groups.forAccount', {name: account.nickname || account.uid})}>
+        <SelectValue /></SelectTrigger>
+      <SelectContent><SelectItem value="ungrouped">{t('wb.groups.ungrouped')}</SelectItem>
+        {!known && <SelectItem value={String(account.wb_group_id)} disabled>{account.wb_group_name || `#${account.wb_group_id}`}</SelectItem>}
+        {wbGroups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+      </SelectContent>
+    </Select> : <Badge variant="outline" className="mt-1 max-w-full truncate rounded-full text-[10px]">
+      {account.wb_group_name || wbGroups.find((group) => group.id === account.wb_group_id)?.name || t('wb.groups.ungrouped')}</Badge>;
+  }
+
   function renderAvatar(a: Account) {
     return (
       <div
@@ -1676,10 +1753,13 @@ function WorkBuddyAccounts() {
               </span>
             )}
             {isAdmin && (
-              <UploadAccountsButton upstreamId={groupId} groups={groups} onSuccess={reloadAll} />
+              <UploadAccountsButton upstreamId={groupId} groups={groups} onSuccess={reloadAll}
+                wbGroups={logicalGroupsEnabled ? wbGroups : undefined} wbGroupsReady={logicalGroupsReady}
+                defaultWbGroupId={defaultGroupId} />
             )}
             {isAdmin && (
-              <Button size="sm" className="rounded-full" onClick={() => setAddOpen(true)}>
+              <Button size="sm" className="rounded-full" onClick={() => setAddOpen(true)}
+                disabled={logicalGroupsEnabled && !logicalGroupsReady}>
                 <Plus />
                 {t('accounts.addAccount')}
               </Button>
@@ -1702,17 +1782,17 @@ function WorkBuddyAccounts() {
       <PageSectionTabs />
       <AccountRiskWarnings upstreamId={groupId} activeOnly />
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2" aria-label={t('wb.instances.label')}>
           <Button
             variant={groupId == null ? 'default' : 'outline'}
             size="sm"
             className="rounded-full"
             onClick={() => setGroupId(null)}
           >
-            {t('accounts.groupDefault')}
+            {t('wb.instances.default')}
           </Button>
           {groups
-            .filter((g) => !g.is_default && g.id != null)
+            .filter((g) => !g.is_default && g.id != null && !isDefaultWbRuntime(g.id, groups))
             .map((g) => (
               <Button
                 key={g.id}
@@ -1733,46 +1813,61 @@ function WorkBuddyAccounts() {
               onClick={() => setGroupDialogOpen(true)}
             >
               <Plus className="h-3.5 w-3.5" />
-              {t('accounts.groupAdd')}
+              {t('wb.instances.add')}
             </Button>
           )}
           {isAdmin && groupId != null && (
             <ConfirmDialog
-              title={t('accounts.groupDeleteTitle', {name: groupInfo?.name || ''})}
-              description={t('accounts.groupDeleteDesc')}
-              confirmText={t('accounts.groupDelete')}
+              title={t('wb.instances.deleteTitle', {name: groupInfo?.name || ''})}
+              description={t('wb.instances.deleteHint')}
+              confirmText={t('wb.instances.delete')}
               destructive
               onConfirm={() => deleteGroup()}
               trigger={
                 <Button variant="ghost" size="sm" className="rounded-full text-destructive">
                   <Trash2 className="h-3.5 w-3.5" />
-                  {t('accounts.groupDelete')}
+                  {t('wb.instances.delete')}
                 </Button>
               }
             />
           )}
       </div>
+      {logicalGroupsEnabled && <div className="space-y-2 rounded-2xl border border-border/60 p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && <label className="flex items-center gap-2 pr-1 text-xs md:hidden">
+            <input type="checkbox" className="size-4 accent-primary" disabled={assigningGroup}
+              checked={filtered.length > 0 && selectedVisibleUids.length === filtered.length}
+              onChange={(event) => setSelectedUids(new Set(event.target.checked ? filtered.map((account) => account.uid) : []))} />
+            {t('wb.groups.selectAll')}
+          </label>}
+          <Select value={wbGroupFilter} disabled={!logicalGroupsReady || assigningGroup} onValueChange={(value) => {
+            setWbGroupFilter(value as WorkBuddyGroupFilter); setSelectedUids(new Set()); setPage(1);
+          }}>
+            <SelectTrigger className="h-9 w-44 rounded-full" aria-label={t('wb.groups.filter')}><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="all">{t('wb.groups.all')}</SelectItem>
+              <SelectItem value="ungrouped">{t('wb.groups.ungrouped')}</SelectItem>
+              {wbGroups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          {isAdmin && <Button variant="outline" size="sm" className="rounded-full" disabled={!logicalGroupsReady}
+            onClick={() => setWbGroupsOpen(true)}><FolderCog className="size-4" />{t('wb.groups.manage')}</Button>}
+          {isAdmin && selectedVisibleUids.length > 0 && <Select value="" disabled={!logicalGroupsReady || assigningGroup}
+            onValueChange={(value) => void assignLogicalGroup(selectedVisibleUids, value === 'ungrouped' ? null : Number(value))}>
+            <SelectTrigger className="h-9 w-48 rounded-full" aria-label={t('wb.groups.moveSelected', {n: selectedVisibleUids.length})}>
+              <SelectValue placeholder={t('wb.groups.moveSelected', {n: selectedVisibleUids.length})} /></SelectTrigger>
+            <SelectContent><SelectItem value="ungrouped">{t('wb.groups.ungrouped')}</SelectItem>
+              {wbGroups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+            </SelectContent>
+          </Select>}
+        </div>
+        <p className="text-[11px] leading-5 text-muted-foreground">{t('wb.groups.accountHint')}</p>
+        <p className="text-[11px] leading-5 text-muted-foreground">{t(wbGroupFilter === 'all' ? 'wb.groups.allOperations' : 'wb.groups.filteredOperations')}</p>
+        {!logicalGroupsReady && <LoadError message={t('wb.groups.loadFailed')} onRetry={wbGroupList.reload} />}
+      </div>}
       {groupInfo && !groupInfo.manageable && groupId != null && (
         <p className="px-1 text-[11px] leading-4 text-muted-foreground">
-          {t('accounts.groupNoDir', {name: groupInfo.name})}
+          {t('wb.instances.noDir', {name: groupInfo.name})}
         </p>
-      )}
-
-      {/* 分组和默认分组共用一套上游实例 → 这一组的账号不会被加载。不解释的话，
-          「未加载」看起来像坏了：用户会反复重扫码、重试（issue #94）。 */}
-      {sharedInstance && (
-        <div className="flex items-start gap-2.5 rounded-2xl bg-amber-500/10 px-3.5 py-3 ring-1 ring-amber-500/20">
-          <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-          <div className="min-w-0 space-y-1">
-            <div className="text-xs font-medium">{t('accounts.sharedInstanceTitle')}</div>
-            <p className="text-[11px] leading-4 text-muted-foreground">
-              {t('accounts.sharedInstanceHint')}
-            </p>
-            <Link href="/settings" className="inline-block text-[11px] text-blue-500 hover:underline">
-              {t('accounts.sharedInstanceAction')}
-            </Link>
-          </div>
-        </div>
       )}
 
       {/* 部分取数失败：**不能**升级成整页错误——账号列表本身可能是好的，
@@ -1787,7 +1882,7 @@ function WorkBuddyAccounts() {
         <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reload} />
       )}
       {groupsFailed && (
-        <LoadError message={t('accounts.groupsFailed')} onRetry={groupList.reload} />
+        <LoadError message={t('wb.instances.loadFailed')} onRetry={groupList.reload} />
       )}
       {creditsFailed && (
         <LoadError message={t('accounts.creditsAutoFailed')} onRetry={refreshCredits} />
@@ -1891,6 +1986,9 @@ function WorkBuddyAccounts() {
             <div key={a.file} className="space-y-2.5 px-3.5 py-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2.5">
+                  {isAdmin && logicalGroupsEnabled && <input type="checkbox" className="size-4 shrink-0 accent-primary"
+                    aria-label={t('wb.groups.selectAccount', {name: a.nickname || a.uid})} checked={selectedUids.has(a.uid)} disabled={assigningGroup}
+                    onChange={(event) => setSelectedUids((previous) => {const next = new Set(previous); if (event.target.checked) next.add(a.uid); else next.delete(a.uid); return next;})} />}
                   {renderAvatar(a)}
                   <div className="min-w-0">
                     <div
@@ -1901,6 +1999,7 @@ function WorkBuddyAccounts() {
                       {a.nickname || t('accounts.unnamed')}
                     </div>
                     <div className="truncate font-mono text-[11px] text-muted-foreground">{a.uid}</div>
+                    {renderLogicalGroup(a)}
                     {a.note ? (
                       <div className="truncate text-[11px] text-muted-foreground" title={a.note}>
                         {t('accounts.noteLabel')}{a.note}
@@ -1956,7 +2055,11 @@ function WorkBuddyAccounts() {
         <Table className="table-fixed wb-first-left [&_td]:overflow-hidden">
           <TableHeader>
             <TableRow className="border-b border-border/60 hover:bg-transparent">
-              <TableHead className="w-[17%] pl-4 text-[11px] text-muted-foreground">{t('accounts.colNickname')}</TableHead>
+              <TableHead className="w-[17%] pl-4 text-[11px] text-muted-foreground"><div className="flex items-center gap-2">
+                {isAdmin && logicalGroupsEnabled && <input type="checkbox" className="size-4 shrink-0 accent-primary" disabled={assigningGroup}
+                  aria-label={t('wb.groups.selectAll')} checked={filtered.length > 0 && selectedVisibleUids.length === filtered.length}
+                  onChange={(event) => setSelectedUids(new Set(event.target.checked ? filtered.map((account) => account.uid) : []))} />}
+                {t('accounts.colNickname')}</div></TableHead>
               <TableHead className="w-[14%] text-[11px] text-muted-foreground">UID</TableHead>
               <TableHead className="w-[14%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
               <TableHead className="w-[14%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
@@ -1978,6 +2081,10 @@ function WorkBuddyAccounts() {
                   onPointerDown={(e) => handleDragPointerDown(e, a)}
                 >
                   <div className="flex items-center gap-2.5">
+                    {isAdmin && logicalGroupsEnabled && <input type="checkbox" className="size-4 shrink-0 accent-primary"
+                      aria-label={t('wb.groups.selectAccount', {name: a.nickname || a.uid})} checked={selectedUids.has(a.uid)} disabled={assigningGroup}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onChange={(event) => setSelectedUids((previous) => {const next = new Set(previous); if (event.target.checked) next.add(a.uid); else next.delete(a.uid); return next;})} />}
                     {renderAvatar(a)}
                     <div className="min-w-0">
                       <div className={'truncate text-sm font-medium ' + (a.is_expired ? 'text-muted-foreground' : '')}>
@@ -1988,6 +2095,7 @@ function WorkBuddyAccounts() {
                           {t('accounts.noteLabel')}{a.note}
                         </div>
                       ) : null}
+                      <div onPointerDown={(event) => event.stopPropagation()}>{renderLogicalGroup(a)}</div>
                     </div>
                     {/* 版本徽章不再逐行重复：账号表本来就按当前版本过滤，每行都是
                         同一版本，右上角的切换按钮已经说明了这件事（issue #313）。 */}
@@ -2048,6 +2156,9 @@ function WorkBuddyAccounts() {
             description={t('accounts.emptyRealmDesc')}
             className="flex flex-col items-center justify-center py-16 text-center"
           />
+        ) : noAccountsInGroup ? (
+          <EmptyState icon={Users} title={t('wb.groups.noAccounts')} description={t('wb.groups.noAccountsHint')}
+            className="flex flex-col items-center justify-center py-16 text-center" />
         ) : noMatch ? (
           <EmptyState
             icon={Search}
@@ -2104,7 +2215,10 @@ function WorkBuddyAccounts() {
       </div>
 
       <AddAccountDialog open={addOpen} onOpenChange={setAddOpen}
-                        onSuccess={handleLoginSuccess} upstreamId={groupId} />
+                        onSuccess={handleLoginSuccess} upstreamId={groupId}
+                        wbGroups={logicalGroupsEnabled ? wbGroups : undefined} wbGroupsReady={logicalGroupsReady}
+                        defaultWbGroupId={defaultGroupId} />
+      <WorkBuddyGroupsDialog open={wbGroupsOpen} onOpenChange={setWbGroupsOpen} groups={wbGroups} onSaved={reloadAll} />
       <ReloginQueueDialog
         open={queueOpen}
         onOpenChange={setQueueOpen}
@@ -2117,7 +2231,9 @@ function WorkBuddyAccounts() {
         account={moveTarget}
         open={moveTarget !== null}
         onOpenChange={(open) => { if (!open) setMoveTarget(null); }}
-        groups={groups}
+        groups={groups.filter((group) => group.is_default
+          ? !logicalGroupsEnabled
+          : !isDefaultWbRuntime(group.id, groups))}
         fromGroupId={groupId}
         onMoved={reloadAll}
       />
@@ -2126,11 +2242,13 @@ function WorkBuddyAccounts() {
         onOpenChange={setGroupDialogOpen}
         editing={null}
         defaultUpstream={groups.find((g) => g.is_default) ?? null}
-        simple
         onSaved={(item) => {
           // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
           // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
-          if (item && item.id != null) setGroupId(item.id);
+          if (item && item.id != null) {
+            const defaultUrl = groups.find((group) => group.is_default)?.base_url.replace(/\/+$/, '');
+            setGroupId(item.base_url.replace(/\/+$/, '') === defaultUrl ? null : item.id);
+          }
           void groupList.reload();
         }}
       />

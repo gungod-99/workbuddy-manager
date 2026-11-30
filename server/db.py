@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   realm         TEXT    NOT NULL DEFAULT '',
   platform      TEXT    NOT NULL DEFAULT 'wb',
   ca_group_id   INTEGER,
+  wb_group_id   INTEGER,
   quota         INTEGER NOT NULL DEFAULT 0,
   used_tokens   INTEGER NOT NULL DEFAULT 0,
   -- 积分额度与已用量（issue #27）：与 token 限额**各自独立**，0 = 不限。
@@ -459,6 +460,17 @@ CREATE TABLE IF NOT EXISTS codearts_account_groups (
   group_id   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_codearts_membership ON codearts_account_groups(group_id);
+
+CREATE TABLE IF NOT EXISTS wb_groups (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wb_account_groups (
+  account_uid TEXT PRIMARY KEY,
+  group_id    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_membership ON wb_account_groups(group_id);
 
 CREATE TABLE IF NOT EXISTS upstreams (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -859,6 +871,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('api_keys', 'upstream_id', 'INTEGER'),
     ('api_keys', 'platform', "TEXT NOT NULL DEFAULT 'wb'"),
     ('api_keys', 'ca_group_id', 'INTEGER'),
+    ('api_keys', 'wb_group_id', 'INTEGER'),
     ('upstreams', 'platform', "TEXT NOT NULL DEFAULT 'wb'"),
     # 分组（账号池）的**本地账号目录**：面板据此列账号 / 添号 / 移动账号。
     # 空 = 不做账号管理（该分组只用于密钥转发）。默认分组的目录来自 WB_AUTH_DIR，

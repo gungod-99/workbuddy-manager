@@ -1,0 +1,1087 @@
+diff --git a/internal/pool/account_scope_test.go b/internal/pool/account_scope_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/pool/account_scope_test.go
+@@ -0,0 +1,81 @@
++package pool
++
++import (
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestAllowedSelectionNeverFallsBackOutsideScope(t *testing.T) {
++	p := New("")
++	t.Cleanup(p.Close)
++	p.Add(&auth.Auth{UID: "inside"})
++	p.Add(&auth.Auth{UID: "outside"})
++	allowed := map[string]bool{"inside": true}
++	for index := 0; index < 20; index++ {
++		if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", allowed); got == nil || got.UID != "inside" {
++			t.Fatalf("selected %+v outside the allowed account", got)
++		}
++	}
++	if got := p.PickExcludingForRealmAllowed(map[string]bool{"inside": true}, "model", "cn", allowed); got != nil {
++		t.Fatalf("retry exclusion escaped scope: %+v", got)
++	}
++	p.Cooldown("inside", CoolSoft, time.Hour, "temporary")
++	if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", allowed); got == nil || got.UID != "inside" {
++		t.Fatalf("soft cooldown fallback escaped scope: %+v", got)
++	}
++	p.Cooldown("inside", CoolHard, time.Hour, "no credits")
++	if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", allowed); got != nil {
++		t.Fatalf("hard cooldown escaped to healthy outside account: %+v", got)
++	}
++	if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", map[string]bool{}); got != nil {
++		t.Fatalf("empty authorization must never mean full pool: %+v", got)
++	}
++	if got := p.PickByUIDForModelAllowed("outside", "model", allowed); got != nil {
++		t.Fatalf("old sticky UID escaped scope: %+v", got)
++	}
++	if got := p.PickExcludingForRealm(nil, "model", "cn"); got == nil || got.UID != "outside" {
++		t.Fatalf("legacy selection changed: %+v", got)
++	}
++}
++
++func TestAllowedSelectionRetainsModelRealmAndInflightLimits(t *testing.T) {
++	p := New("")
++	t.Cleanup(p.Close)
++	p.Add(&auth.Auth{UID: "inside", Domain: "www.codebuddy.cn"})
++	p.Add(&auth.Auth{UID: "global", Domain: "www.workbuddy.ai"})
++	p.Add(&auth.Auth{UID: "outside"})
++	allowed := map[string]bool{"inside": true, "global": true}
++	p.SetMaxInFlight(1)
++	if !p.Acquire("inside") {
++		t.Fatal("failed to acquire test account")
++	}
++	if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", allowed); got != nil {
++		t.Fatalf("full authorized CN account must not fall back to another realm/group: %+v", got)
++	}
++	if got := p.AvailableUIDsForModelRealmAllowed("model", "cn", allowed); len(got) != 0 {
++		t.Fatalf("full account appeared as available: %v", got)
++	}
++	p.Release("inside")
++	p.BlockModelBackoff("inside", "model", "11102 model unavailable")
++	p.BlockModelBackoff("outside", "model", "11102 model unavailable")
++	if got := p.PickByUIDForModelAllowed("inside", "model", allowed); got != nil {
++		t.Fatalf("model-limited sticky account selected: %+v", got)
++	}
++	if n := p.ClearModelBlocksAllowed("model", allowed); n != 1 {
++		t.Fatalf("cleared %d accounts; expected only authorized inside", n)
++	}
++	outside, _ := p.Status("outside")
++	if len(outside.RateLimitedModels) != 1 {
++		t.Fatalf("scoped self-heal changed outside account: %+v", outside)
++	}
++	if got := p.PickExcludingForRealmAllowed(nil, "model", "cn", allowed); got == nil || got.UID != "inside" {
++		t.Fatalf("authorized healed account was not selected: %+v", got)
++	}
++	// A newly hot-loaded account must not become authorized by an old request.
++	p.Add(&auth.Auth{UID: "new-account"})
++	if got := p.PickExcludingForRealmAllowed(map[string]bool{"inside": true}, "model", "cn", allowed); got != nil {
++		t.Fatalf("account added during a request escaped positive allowlist: %+v", got)
++	}
++}
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -189,13 +189,20 @@
+ // 选号侧发现「该模型 0 个可用账号」时调用本方法自愈：清一次、重试一次。
+ // 只清 reason 以 "11102" 开头的条目，不碰 6004 的独立冷却表。
+ func (p *Pool) ClearModelBlocks(model string) int {
++	return p.ClearModelBlocksAllowed(model, nil)
++}
++
++func (p *Pool) ClearModelBlocksAllowed(model string, allowed map[string]bool) int {
+ 	if model == "" {
+ 		return 0
+ 	}
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	n := 0
+-	for _, e := range p.byUID {
++	for uid, e := range p.byUID {
++		if allowed != nil && !allowed[uid] {
++			continue
++		}
+ 		if len(e.modelCooldowns) == 0 {
+ 			continue
+ 		}
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -36,6 +36,10 @@
+ // 注意：模型豁免只进 normal 选号（候选 healthy 判定）；全冷却兜底不参与模型豁免——
+ // 兜底本来就是在"无任何 direct 可用"时的降级，切模型可用性已在 normal 阶段体现。
+ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
++	return p.pickAllowed(tried, reqModel, realm, nil)
++}
++
++func (p *Pool) pickAllowed(tried map[string]bool, reqModel, realm string, allowed map[string]bool) *auth.Auth {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	now := time.Now()
+@@ -52,6 +56,9 @@
+ 	}
+ 	var cands []*entry
+ 	for uid, e := range p.byUID {
++		if allowed != nil && !allowed[uid] {
++			continue
++		}
+ 		if tried != nil && tried[uid] {
+ 			continue
+ 		}
+@@ -80,7 +87,7 @@
+ 	if len(cands) == 0 {
+ 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
+ 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
+-		return p.pickEarliestExpiryLocked(tried, now, realm)
++		return p.pickEarliestExpiryAllowedLocked(tried, now, realm, allowed)
+ 	}
+ 	// top5 短名单按三因子权重降序截断（而非 credits 单纯降序）：否则闲置补偿
+ 	// 根本进不了短名单决策，低 credits 但久置的账号会永远排不进 top5。
+@@ -247,8 +254,15 @@
+ // CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
+ // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
+ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm string) *auth.Auth {
++	return p.pickEarliestExpiryAllowedLocked(tried, now, realm, nil)
++}
++
++func (p *Pool) pickEarliestExpiryAllowedLocked(tried map[string]bool, now time.Time, realm string, allowed map[string]bool) *auth.Auth {
+ 	var best *entry
+ 	for uid, e := range p.byUID {
++		if allowed != nil && !allowed[uid] {
++			continue
++		}
+ 		if tried != nil && tried[uid] {
+ 			continue
+ 		}
+diff --git a/internal/pool/realm.go b/internal/pool/realm.go
+--- a/internal/pool/realm.go
++++ b/internal/pool/realm.go
+@@ -15,6 +15,12 @@
+ 	return p.pick(tried, reqModel, realm)
+ }
+ 
++// PickExcludingForRealmAllowed keeps authorization separate from retry history.
++// nil preserves the unrestricted pool; a non-nil empty map authorizes no account.
++func (p *Pool) PickExcludingForRealmAllowed(tried map[string]bool, reqModel, realm string, allowed map[string]bool) *auth.Auth {
++	return p.pickAllowed(tried, reqModel, realm, allowed)
++}
++
+ // AvailableUIDsForRealm 同 AvailableUIDs，但仅返回 Realm()==realm 的账号。
+ // DeptestOnly: 仅 realm_test.go 引用；生产经 wiring.go 走
+ // AvailableUIDsForModelRealm。保留作 ForModelRealm 的模型维度退化
+@@ -27,6 +33,12 @@
+ // AvailableUIDsForModelRealm 同 AvailableUIDsForModel，但仅返回 Realm()==realm 的账号
+ // （6004 模型豁免照常生效）。realm=="" 退化为 AvailableUIDsForModel。
+ func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
++	return p.AvailableUIDsForModelRealmAllowed(model, realm, nil)
++}
++
++func (p *Pool) AvailableUIDsForModelRealmAllowed(model, realm string, allowed map[string]bool) []string {
+ 	return p.availableUIDsLocked(realm,
+-		func(e *entry, now time.Time) bool { return e.healthyForModel(now, model) })
++		func(e *entry, now time.Time) bool {
++			return (allowed == nil || allowed[e.a.UID]) && e.healthyForModel(now, model)
++		})
+ }
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -356,6 +356,13 @@
+ // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
+ // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
+ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
++	return p.PickByUIDForModelAllowed(uid, model, nil)
++}
++
++func (p *Pool) PickByUIDForModelAllowed(uid, model string, allowed map[string]bool) *auth.Auth {
++	if allowed != nil && !allowed[uid] {
++		return nil
++	}
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	e, ok := p.byUID[uid]
+diff --git a/internal/server/account_scope.go b/internal/server/account_scope.go
+new file mode 100644
+--- /dev/null
++++ b/internal/server/account_scope.go
+@@ -0,0 +1,126 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++)
++
++const accountScopeHeader = "X-WB-Account-Scope"
++const accountScopeCapabilityPath = "/v1/wb-account-scope"
++
++type accountScope struct {
++	Allowed   map[string]bool
++	Namespace string
++}
++
++type accountScopeContextKey struct{}
++
++type accountScopePayload struct {
++	Version   int      `json:"v"`
++	At        int64    `json:"at"`
++	Method    string   `json:"method"`
++	Path      string   `json:"path"`
++	Accounts  []string `json:"accounts"`
++	Namespace string   `json:"namespace"`
++}
++
++func verifyAccountScope(token, secret, method, path string, now int64) (*accountScope, error) {
++	invalid := errors.New("invalid account scope")
++	if secret == "" || len(token) == 0 || len(token) > 32768 {
++		return nil, invalid
++	}
++	parts := strings.Split(token, ".")
++	if len(parts) != 2 {
++		return nil, invalid
++	}
++	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
++	if err != nil || base64.RawURLEncoding.EncodeToString(payload) != parts[0] {
++		return nil, invalid
++	}
++	signature, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
++	if err != nil || len(signature) != sha256.Size || base64.RawURLEncoding.EncodeToString(signature) != parts[1] {
++		return nil, invalid
++	}
++	mac := hmac.New(sha256.New, []byte(secret))
++	_, _ = mac.Write([]byte("wb-account-scope-v1." + parts[0]))
++	if !hmac.Equal(signature, mac.Sum(nil)) || !utf8.Valid(payload) {
++		return nil, invalid
++	}
++	var value accountScopePayload
++	decoder := json.NewDecoder(bytes.NewReader(payload))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&value); err != nil {
++		return nil, invalid
++	}
++	if err := decoder.Decode(new(any)); err != io.EOF {
++		return nil, invalid
++	}
++	if value.Version != 1 || value.At < now-120 || value.At > now+30 ||
++		(value.Method != http.MethodGet && value.Method != http.MethodPost) ||
++		value.Method != method || value.Path != path || value.Accounts == nil || len(value.Accounts) > 200 ||
++		len(value.Namespace) != 64 {
++		return nil, invalid
++	}
++	for _, character := range value.Namespace {
++		if !(character >= 'a' && character <= 'f') && !(character >= '0' && character <= '9') {
++			return nil, invalid
++		}
++	}
++	allowed := make(map[string]bool, len(value.Accounts))
++	for index, uid := range value.Accounts {
++		if len(uid) == 0 || utf8.RuneCountInString(uid) > 256 || !utf8.ValidString(uid) ||
++			(index > 0 && value.Accounts[index-1] >= uid) {
++			return nil, invalid
++		}
++		for _, character := range uid {
++			if unicode.IsControl(character) {
++				return nil, invalid
++			}
++		}
++		allowed[uid] = true
++	}
++	return &accountScope{Allowed: allowed, Namespace: value.Namespace}, nil
++}
++
++func requestAccountScope(request *http.Request) *accountScope {
++	scope, _ := request.Context().Value(accountScopeContextKey{}).(*accountScope)
++	return scope
++}
++
++func requestAllowedAccounts(request *http.Request) map[string]bool {
++	if scope := requestAccountScope(request); scope != nil {
++		return scope.Allowed
++	}
++	return nil
++}
++
++func (h *Handler) authenticateAccountScope(w http.ResponseWriter, request *http.Request) (*http.Request, bool) {
++	values := request.Header.Values(accountScopeHeader)
++	if len(values) == 0 {
++		return request, true
++	}
++	if len(values) == 1 {
++		if scope, err := verifyAccountScope(values[0], h.cfg.APIKey, request.Method, request.URL.Path, time.Now().Unix()); err == nil {
++			w.Header().Set(accountScopeHeader, "v1")
++			return request.WithContext(context.WithValue(request.Context(), accountScopeContextKey{}, scope)), true
++		}
++	}
++	writeOpenAIError(w, http.StatusForbidden, "invalid_account_scope", "WB account scope is invalid or expired")
++	return nil, false
++}
++
++func (h *Handler) accountScopeCapability(w http.ResponseWriter, request *http.Request) {
++	w.Header().Set(accountScopeHeader, "v1")
++	writeJSON(w, http.StatusOK, map[string]int{"version": 1})
++}
+diff --git a/internal/server/account_scope_test.go b/internal/server/account_scope_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/server/account_scope_test.go
+@@ -0,0 +1,433 @@
++package server
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sort"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++const scopeTestSecret = "test-upstream-only-key"
++const scopeTestNamespace = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
++
++func signAccountScopeForTest(t *testing.T, value any, secret string) string {
++	t.Helper()
++	raw, err := json.Marshal(value)
++	if err != nil {
++		t.Fatal(err)
++	}
++	encoded := base64.RawURLEncoding.EncodeToString(raw)
++	mac := hmac.New(sha256.New, []byte(secret))
++	_, _ = mac.Write([]byte("wb-account-scope-v1." + encoded))
++	return encoded + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
++}
++
++func scopePayloadForTest(accounts []string, method, path string) accountScopePayload {
++	return accountScopePayload{Version: 1, At: time.Now().Unix(), Method: method,
++		Path: path, Accounts: accounts, Namespace: scopeTestNamespace}
++}
++
++func scopedRequestForTest(t *testing.T, method, path, body string, accounts ...string) *http.Request {
++	t.Helper()
++	if accounts == nil {
++		accounts = []string{}
++	}
++	sort.Strings(accounts)
++	request := httptest.NewRequest(method, path, strings.NewReader(body))
++	request.Header.Set("Authorization", "Bearer "+scopeTestSecret)
++	request.Header.Set(accountScopeHeader, signAccountScopeForTest(t, scopePayloadForTest(accounts, method, path), scopeTestSecret))
++	return request
++}
++
++func TestAccountScopeValidationAndTimeBounds(t *testing.T) {
++	const now = int64(1800000000)
++	valid := scopePayloadForTest([]string{"account-非十六进制", "vendor:user-7"}, "POST", "/v1/chat/completions")
++	valid.At = now
++	for _, at := range []int64{now - 120, now, now + 30} {
++		value := valid
++		value.At = at
++		scope, err := verifyAccountScope(signAccountScopeForTest(t, value, scopeTestSecret), scopeTestSecret, "POST", valid.Path, now)
++		if err != nil || scope == nil || !scope.Allowed["vendor:user-7"] {
++			t.Fatalf("valid scope at=%d rejected: %+v %v", at, scope, err)
++		}
++	}
++	for name, mutate := range map[string]func(*accountScopePayload){
++		"old":           func(v *accountScopePayload) { v.At = now - 121 },
++		"future":        func(v *accountScopePayload) { v.At = now + 31 },
++		"version":       func(v *accountScopePayload) { v.Version = 2 },
++		"null-accounts": func(v *accountScopePayload) { v.Accounts = nil },
++		"empty-uid":     func(v *accountScopePayload) { v.Accounts = []string{""} },
++		"duplicate":     func(v *accountScopePayload) { v.Accounts = []string{"a", "a"} },
++		"unsorted":      func(v *accountScopePayload) { v.Accounts = []string{"b", "a"} },
++		"uid-long":      func(v *accountScopePayload) { v.Accounts = []string{strings.Repeat("x", 257)} },
++		"control":       func(v *accountScopePayload) { v.Accounts = []string{"a\nb"} },
++		"too-many": func(v *accountScopePayload) {
++			v.Accounts = make([]string, 201)
++			for i := range v.Accounts {
++				v.Accounts[i] = fmt.Sprintf("%03d", i)
++			}
++		},
++		"namespace-uppercase": func(v *accountScopePayload) { v.Namespace = strings.ToUpper(v.Namespace) },
++		"namespace-short":     func(v *accountScopePayload) { v.Namespace = "abc" },
++		"wrong-method":        func(v *accountScopePayload) { v.Method = "GET" },
++		"unsupported-method":  func(v *accountScopePayload) { v.Method = "DELETE" },
++		"wrong-path":          func(v *accountScopePayload) { v.Path = "/other" },
++	} {
++		t.Run(name, func(t *testing.T) {
++			value := valid
++			mutate(&value)
++			if scope, err := verifyAccountScope(signAccountScopeForTest(t, value, scopeTestSecret), scopeTestSecret, "POST", valid.Path, now); err == nil || scope != nil {
++				t.Fatalf("invalid scope accepted: %+v", scope)
++			}
++		})
++	}
++	empty := valid
++	empty.Accounts = []string{}
++	scope, err := verifyAccountScope(signAccountScopeForTest(t, empty, scopeTestSecret), scopeTestSecret, "POST", valid.Path, now)
++	if err != nil || scope.Allowed == nil || len(scope.Allowed) != 0 {
++		t.Fatalf("empty scope must stay explicitly empty: %+v %v", scope, err)
++	}
++	token := signAccountScopeForTest(t, valid, scopeTestSecret)
++	for _, forged := range []string{"", "invalid", token + "=", token + ".extra", strings.Repeat("x", 32769),
++		signAccountScopeForTest(t, valid, "wrong-key"), "x" + token} {
++		if scope, err := verifyAccountScope(forged, scopeTestSecret, "POST", valid.Path, now); err == nil || scope != nil {
++			t.Fatal("forged or malformed scope accepted")
++		}
++	}
++}
++
++func TestAccountScopeCapabilityAndRejectWithoutFallback(t *testing.T) {
++	var calls int
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) { calls++; return 200, sseOK, true })
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret})
++	unauthorized := httptest.NewRecorder()
++	h.ServeHTTP(unauthorized, httptest.NewRequest("GET", accountScopeCapabilityPath, nil))
++	if unauthorized.Code != http.StatusUnauthorized {
++		t.Fatalf("capability exposed without bearer: %d", unauthorized.Code)
++	}
++	capability := httptest.NewRecorder()
++	r := httptest.NewRequest("GET", accountScopeCapabilityPath, nil)
++	r.Header.Set("Authorization", "Bearer "+scopeTestSecret)
++	h.ServeHTTP(capability, r)
++	if capability.Code != 200 || capability.Header().Get(accountScopeHeader) != "v1" || strings.TrimSpace(capability.Body.String()) != `{"version":1}` {
++		t.Fatalf("bad capability response: %d %s %v", capability.Code, capability.Body, capability.Header())
++	}
++	for _, mode := range []string{"empty", "forged", "duplicate-header", "wrong-path"} {
++		r := scopedRequestForTest(t, "POST", "/v1/chat/completions", `{"model":"glm-5.2","messages":[]}`, "a")
++		switch mode {
++		case "empty":
++			r.Header.Set(accountScopeHeader, "")
++		case "forged":
++			r.Header.Set(accountScopeHeader, r.Header.Get(accountScopeHeader)+"x")
++		case "duplicate-header":
++			r.Header.Add(accountScopeHeader, r.Header.Get(accountScopeHeader))
++		case "wrong-path":
++			r.URL.Path = "/v1/tools/search"
++		}
++		response := httptest.NewRecorder()
++		h.ServeHTTP(response, r)
++		if response.Code != 403 {
++			t.Fatalf("%s: code=%d body=%s", mode, response.Code, response.Body)
++		}
++	}
++	if calls != 0 {
++		t.Fatalf("rejected scopes reached upstream %d times", calls)
++	}
++	legacy := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
++	legacy.Header.Set("Authorization", "Bearer "+scopeTestSecret)
++	response := httptest.NewRecorder()
++	h.ServeHTTP(response, legacy)
++	if response.Code != 200 || calls != 1 {
++		t.Fatalf("legacy behavior changed: %d calls=%d", response.Code, calls)
++	}
++}
++
++func TestAccountScopeEmptyChatAndToolsNeverUseAnyAccount(t *testing.T) {
++	var calls int
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) { calls++; return 200, sseOK, true })
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret})
++	for path, body := range map[string]string{
++		"/v1/chat/completions": `{"model":"glm-5.2","messages":[]}`,
++		"/v1/tools/search":     `{"query":"test"}`,
++	} {
++		response := httptest.NewRecorder()
++		h.ServeHTTP(response, scopedRequestForTest(t, "POST", path, body))
++		if response.Code != 503 {
++			t.Fatalf("%s returned %d, want empty-group 503: %s", path, response.Code, response.Body)
++		}
++	}
++	if calls != 0 {
++		t.Fatalf("empty group consumed %d upstream calls", calls)
++	}
++}
++
++func TestAccountScopeStickyAndRetryRemainInsideGroup(t *testing.T) {
++	var calls []string
++	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		calls = append(calls, authz)
++		if authz == "Bearer a" {
++			return 402, `{"code":1,"msg":"余额不足"}`, false
++		}
++		return 200, sseOK, true
++	})
++	p := testPoolWith(
++		&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "b", AccessToken: "b", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "outside", AccessToken: "outside", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	p.SetCredits("a", 4000)
++	p.SetCredits("outside", 1000000)
++	router := session.New(session.Config{Available: p.AvailableUIDs, PickForModel: func(model string, ids []string) string { return p.WeightedPickAmong(ids, model) }})
++	router.Bind("conversation", "outside")
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret, Session: router, MaxRotate: 5})
++	body := `{"model":"glm-5.2","stream":true,"conversation_id":"conversation","messages":[]}`
++	for i := 0; i < 2; i++ {
++		response := httptest.NewRecorder()
++		h.ServeHTTP(response, scopedRequestForTest(t, "POST", "/v1/chat/completions", body, "a", "b"))
++		if response.Code != 200 {
++			t.Fatalf("scoped turn %d: %d %s", i, response.Code, response.Body)
++		}
++	}
++	if strings.Join(calls, ",") != "Bearer a,Bearer b,Bearer b" {
++		t.Fatalf("retry/sticky calls=%v", calls)
++	}
++	outside, _ := p.Status("outside")
++	if outside.InFlight != 0 || outside.ErrTotal != 0 {
++		t.Fatalf("outside account changed: %+v", outside)
++	}
++	// Reusing the client's conversation ID with another group must not borrow b.
++	response := httptest.NewRecorder()
++	h.ServeHTTP(response, scopedRequestForTest(t, "POST", "/v1/chat/completions", body, "outside"))
++	if response.Code != 200 || calls[len(calls)-1] != "Bearer outside" {
++		t.Fatalf("changed group reused stale sticky UID: %v", calls)
++	}
++}
++
++func TestAccountScopeNamespaceSeparatesSameClientConversation(t *testing.T) {
++	var calls []string
++	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		calls = append(calls, authz)
++		return 200, sseOK, true
++	})
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "b", AccessToken: "b", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	store := newBindStore()
++	router := session.New(session.Config{Available: p.AvailableUIDs, Store: store,
++		PickForModel: func(_ string, ids []string) string { return ids[0] }})
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret, Session: router})
++	body := `{"model":"glm-5.2","stream":true,"conversation_id":"same-client-id","messages":[]}`
++	namespaces := []string{scopeTestNamespace, strings.Repeat("f", 64), scopeTestNamespace}
++	for _, namespace := range namespaces {
++		value := scopePayloadForTest([]string{"a", "b"}, "POST", "/v1/chat/completions")
++		value.Namespace = namespace
++		r := scopedRequestForTest(t, "POST", "/v1/chat/completions", body, "a", "b")
++		r.Header.Set(accountScopeHeader, signAccountScopeForTest(t, value, scopeTestSecret))
++		response := httptest.NewRecorder()
++		h.ServeHTTP(response, r)
++		if response.Code != 200 {
++			t.Fatalf("scoped conversation failed: %d %s", response.Code, response.Body)
++		}
++	}
++	if strings.Join(calls, ",") != "Bearer a,Bearer b,Bearer a" {
++		t.Fatalf("different key namespaces shared a sticky binding: %v", calls)
++	}
++	if uid, ok := store.lastUID("wb-scope:" + scopeTestNamespace + ":same-client-id"); !ok || uid != "a" {
++		t.Fatal("first namespace binding was overwritten by another key")
++	}
++}
++
++func TestAccountScopeConcurrentRequestsDoNotShareAuthorizationOrSerialize(t *testing.T) {
++	entered := make(chan string, 2)
++	gate := make(chan struct{})
++	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		entered <- authz
++		<-gate
++		return 200, sseOK, true
++	})
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "b", AccessToken: "b", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret})
++	requests := []*http.Request{
++		scopedRequestForTest(t, "POST", "/v1/chat/completions", `{"model":"glm-5.2","stream":true,"messages":[]}`, "a"),
++		scopedRequestForTest(t, "POST", "/v1/chat/completions", `{"model":"glm-5.2","stream":true,"messages":[]}`, "b"),
++	}
++	responses := []*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
++	var workers sync.WaitGroup
++	for index, request := range requests {
++		workers.Add(1)
++		go func(index int, request *http.Request) { defer workers.Done(); h.ServeHTTP(responses[index], request) }(index, request)
++	}
++	defer func() {
++		close(gate)
++		workers.Wait()
++		for _, response := range responses {
++			if response.Code != 200 {
++				t.Errorf("concurrent scoped request failed: %d %s", response.Code, response.Body)
++			}
++		}
++	}()
++	seen := map[string]bool{}
++	for i := 0; i < 2; i++ {
++		select {
++		case authorization := <-entered:
++			seen[authorization] = true
++		case <-time.After(2 * time.Second):
++			t.Fatal("scoped requests blocked each other before upstream dispatch")
++		}
++	}
++	if !seen["Bearer a"] || !seen["Bearer b"] {
++		t.Fatalf("concurrent scopes leaked authorization: %v", seen)
++	}
++}
++
++func TestAccountScopeSelfHealAndLargeRequestFallbackStayAuthorized(t *testing.T) {
++	for _, mode := range []string{"self-heal", "budget", "rotate"} {
++		t.Run(mode, func(t *testing.T) {
++			var calls []string
++			up := newFakeUpstream(t, func(authz string) (int, string, bool) { calls = append(calls, authz); return 200, sseOK, true })
++			p := testPoolWith(&auth.Auth{UID: "inside", AccessToken: "inside", ExpiresAt: 9999999999},
++				&auth.Auth{UID: "outside", AccessToken: "outside", ExpiresAt: 9999999999})
++			t.Cleanup(p.Close)
++			cfg := Config{Pool: p, Upstream: up, APIKey: scopeTestSecret, MaxRotate: 5, LargeRequestBytes: 1}
++			if mode == "rotate" {
++				cfg.LargeRequestBudget = -1
++				cfg.LargeRequestCooldown = time.Hour
++			}
++			h := NewHandler(cfg)
++			if mode == "self-heal" {
++				p.BlockModelBackoff("inside", "glm-5.2", "11102 model unavailable")
++				p.BlockModelBackoff("outside", "glm-5.2", "11102 model unavailable")
++			} else {
++				for i := 0; i < 7; i++ {
++					h.noteLargeUse("inside", time.Now())
++				}
++			}
++			response := httptest.NewRecorder()
++			h.ServeHTTP(response, scopedRequestForTest(t, "POST", "/v1/chat/completions", `{"model":"glm-5.2","stream":true,"messages":[]}`, "inside"))
++			if response.Code != 200 || len(calls) != 1 || calls[0] != "Bearer inside" {
++				t.Fatalf("%s escaped scope: %d calls=%v body=%s", mode, response.Code, calls, response.Body)
++			}
++			if mode == "self-heal" {
++				outside, _ := p.Status("outside")
++				if len(outside.RateLimitedModels) != 1 {
++					t.Fatalf("self-heal changed outside state: %+v", outside)
++				}
++			}
++		})
++	}
++}
++
++func TestAccountScopeToolRetryExcludesOutsideGroup(t *testing.T) {
++	var calls []string
++	up := &upstream.Client{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++		authorization := r.Header.Get("Authorization")
++		calls = append(calls, authorization)
++		body := searchOK
++		if authorization == "Bearer a" {
++			body = `{"code":15001,"msg":"quota_web_search"}`
++		}
++		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++	})}, ChatBaseCN: "https://fake.example", AgentToolBaseOverride: "https://fake.example"}
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "b", AccessToken: "b", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "outside", AccessToken: "outside", ExpiresAt: 9999999999})
++	t.Cleanup(p.Close)
++	p.SetCredits("a", 4000)
++	p.SetCredits("outside", 1000000)
++	h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret, MaxRotate: 4})
++	response := httptest.NewRecorder()
++	h.ServeHTTP(response, scopedRequestForTest(t, "POST", "/v1/tools/search", `{"query":"test"}`, "a", "b"))
++	if response.Code != 200 || strings.Join(calls, ",") != "Bearer a,Bearer b" {
++		t.Fatalf("tool retry escaped: %d %v %s", response.Code, calls, response.Body)
++	}
++}
++
++func TestAccountScopeCatalogDoesNotBorrowWholePoolOrOtherAccountsCache(t *testing.T) {
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true); resetModelsCache() })
++	for _, realm := range []string{"cn", "global"} {
++		t.Run(realm, func(t *testing.T) {
++			resetModelsCache()
++			var mu sync.Mutex
++			calls := make(map[string]int)
++			up := newFakeUpstream(t, func(authorization string) (int, string, bool) {
++				mu.Lock()
++				calls[authorization]++
++				mu.Unlock()
++				id := "catalog-" + strings.TrimPrefix(authorization, "Bearer ")
++				return 200, fmt.Sprintf(`{"code":0,"data":{"models":[{"id":%q,"maxOutputTokens":8192}],"agents":[{"name":"cli","models":[%q]}]}}`, id, id), false
++			})
++			up.GlobalEnabled = true
++			up.ChatBaseGlobal = "https://fake.example"
++			domain := "www.codebuddy.cn"
++			if realm == "global" {
++				domain = "www.workbuddy.ai"
++			}
++			p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "a", Domain: domain, ExpiresAt: 9999999999},
++				&auth.Auth{UID: "b", AccessToken: "b", Domain: domain, ExpiresAt: 9999999999})
++			t.Cleanup(p.Close)
++			h := NewHandler(Config{Pool: p, Upstream: up, APIKey: scopeTestSecret, GlobalEnabled: true})
++			// Prime the legacy full-pool cache before requesting a different account.
++			if len(h.modelList()) == 0 {
++				t.Fatal("fixture did not prime the model cache")
++			}
++			for _, uid := range []string{"b", "a", "b"} {
++				mu.Lock()
++				before := calls["Bearer "+uid]
++				mu.Unlock()
++				response := httptest.NewRecorder()
++				h.ServeHTTP(response, scopedRequestForTest(t, "GET", "/v1/models", "", uid))
++				var result struct {
++					Data []struct {
++						ID string `json:"id"`
++					} `json:"data"`
++				}
++				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
++					t.Fatal(err)
++				}
++				if response.Code != 200 || len(result.Data) != 1 || result.Data[0].ID != realm+":catalog-"+uid {
++					t.Fatalf("catalog borrowed another account: %d %s", response.Code, response.Body)
++				}
++				mu.Lock()
++				after := calls["Bearer "+uid]
++				mu.Unlock()
++				if after <= before {
++					t.Fatalf("scoped catalog reused another/full-pool cache for %s", uid)
++				}
++			}
++			mu.Lock()
++			before := calls["Bearer a"] + calls["Bearer b"]
++			mu.Unlock()
++			empty := httptest.NewRecorder()
++			h.ServeHTTP(empty, scopedRequestForTest(t, "GET", "/v1/models", ""))
++			if empty.Code != 200 || !strings.Contains(empty.Body.String(), `"data":[]`) {
++				t.Fatalf("empty catalog: %d %s", empty.Code, empty.Body)
++			}
++			mu.Lock()
++			after := calls["Bearer a"] + calls["Bearer b"]
++			mu.Unlock()
++			if after != before {
++				t.Fatal("empty scope queried an unauthorized catalog account")
++			}
++		})
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -204,6 +204,7 @@
+ 	// 15001 搜索配额软冷却（见 tool_search.go）。
+ 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
+ 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
++	h.mux.HandleFunc("GET "+accountScopeCapabilityPath, h.withAuth(h.accountScopeCapability))
+ 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
+ 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
+ 	h.mux.HandleFunc("POST /v1/stats/reset", h.withAuth(h.statsReset))
+@@ -243,7 +244,9 @@
+ 				return
+ 			}
+ 		}
+-		next(w, r)
++		if scoped, ok := h.authenticateAccountScope(w, r); ok {
++			next(w, scoped)
++		}
+ 	}
+ }
+ 
+@@ -336,7 +339,7 @@
+ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"object": "list",
+-		"data":   h.modelList(),
++		"data":   h.modelListAllowed(requestAllowedAccounts(r)),
+ 	})
+ }
+ 
+@@ -449,8 +452,12 @@
+ // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
+ // global.enabled=false（显式逃生门）时只列 CN（global 名单不出现）。
+ func (h *Handler) modelList() []map[string]any {
++	return h.modelListAllowed(nil)
++}
++
++func (h *Handler) modelListAllowed(allowed map[string]bool) []map[string]any {
+ 	out := make([]map[string]any, 0)
+-	for _, mi := range h.fetchDynamicModels() {
++	for _, mi := range h.fetchDynamicModelsAllowed(allowed) {
+ 		entry := map[string]any{
+ 			"id":       "cn:" + mi.ID,
+ 			"object":   "model",
+@@ -486,15 +493,23 @@
+ 	if h.cfg.GlobalEnabled {
+ 		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
+ 		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
+-		globalIDs, globalAccount := h.fetchGlobalModels()
+-		// 探测对象形态的全字段条目（与 fetchGlobalModels 共享同一次探测缓存）：
++		globalIDs, globalInfosList := h.globalModelCatalogAllowed(allowed)
++		// 探测对象形态的全字段条目（与模型名使用同一次探测结果）：
+ 		// 命中 id 才透出富字段；窄表/失败 → nil，按裸 ID 条目输出（不编造字段）。
+-		// globalAccount 为 nil（无 global 号）时返回 nil，跳过富字段映射。
++		// 无可用 global 账号时为空，跳过富字段映射。
+ 		globalInfos := map[string]upstream.ModelInfo{}
+-		for _, mi := range h.cfg.Upstream.FetchGlobalModelInfos(globalAccount) {
++		for _, mi := range globalInfosList {
+ 			globalInfos[mi.ID] = mi
+ 		}
+ 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
++		if allowed != nil {
++			globalEfforts = make(map[string][]string, len(globalInfosList))
++			globalDefaults = make(map[string]string, len(globalInfosList))
++			for _, info := range globalInfosList {
++				globalEfforts[info.ID] = info.Efforts
++				globalDefaults[info.ID] = info.DefaultEffort
++			}
++		}
+ 		for _, id := range globalIDs {
+ 			entry := map[string]any{
+ 				"id":       "global:" + id,
+@@ -545,6 +560,15 @@
+ 	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+ }
+ 
++func (h *Handler) globalModelCatalogAllowed(allowed map[string]bool) ([]string, []upstream.ModelInfo) {
++	if allowed == nil {
++		names, account := h.fetchGlobalModels()
++		return names, h.cfg.Upstream.FetchGlobalModelInfos(account)
++	}
++	account := h.cfg.Pool.PickExcludingForRealmAllowed(nil, "", "global", allowed)
++	return h.cfg.Upstream.FetchGlobalModelsUncached(account)
++}
++
+ // rewriteModel 把 outbound chat body 的 model 字段替换为 bare（保留其余字段原样）。
+ // 仅当 bare != 原 model 时由 chatCompletions 调用；body 不可解析时原样返回（不二次错误化）。
+ func rewriteModel(body []byte, bare string) []byte {
+@@ -607,6 +631,22 @@
+ 	return infos
+ }
+ 
++func (h *Handler) fetchDynamicModelsAllowed(allowed map[string]bool) []upstream.ModelInfo {
++	if allowed == nil {
++		return h.fetchDynamicModels()
++	}
++	account := h.cfg.Pool.PickExcludingForRealmAllowed(nil, "", "cn", allowed)
++	if account == nil {
++		return nil
++	}
++	// Scoped catalogs neither consume nor poison the shared whole-pool cache.
++	infos, err := h.cfg.Upstream.FetchModels(account)
++	if err != nil {
++		return nil
++	}
++	return infos
++}
++
+ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// 请求体无大小上限（max_body_mb 已移除）：完整读入，超限类问题交由上游自然返回
+ 	// 错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断防御语义保留在
+@@ -636,6 +676,7 @@
+ 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
+ 	// 裸名 → ("cn", 原串)，CN 现状零回归。
+ 	realm, bareModel := resolveModel(peek.Model)
++	allowed := requestAllowedAccounts(r)
+ 
+ 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
+ 	st := newChatStat(time.Now(), body, peek.Stream)
+@@ -664,6 +705,9 @@
+ 	if stickyKey == "" {
+ 		stickyKey = session.StickyFallbackKey(body)
+ 	}
++	if scope := requestAccountScope(r); scope != nil && stickyKey != "" {
++		stickyKey = "wb-scope:" + scope.Namespace + ":" + stickyKey
++	}
+ 	stickyUID := ""
+ 	if h.cfg.Session != nil && stickyKey != "" {
+ 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
+@@ -672,7 +716,7 @@
+ 		// 恒剥出 realm=cn，跨 realm 粘性会话会被错误钉回 CN 集合；完整前缀才能让
+ 		// 闭包正确过滤到 global 集合（见 cmd/server/wiring.go realmAwareAvailableForModel）。
+ 		// 模型名也参与成本账本与选号过滤，不能用 "-" 占位污染模型键。
+-		if uid, ok := h.cfg.Session.ResolveForModel(stickyKey, peek.Model); ok {
++		if uid, ok := h.cfg.Session.ResolveForModelAllowed(stickyKey, peek.Model, allowed); ok {
+ 			stickyUID = uid
+ 		}
+ 	}
+@@ -813,7 +857,7 @@
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+ 		var acct *auth.Auth
+ 		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
++			acct = h.cfg.Pool.PickByUIDForModelAllowed(stickyUID, bareModel, allowed)
+ 			if acct == nil || (realm != "" && acct.Realm() != realm) {
+ 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+ 				unbindSticky()
+@@ -834,10 +878,10 @@
+ 					}
+ 				}
+ 			}
+-			acct = h.cfg.Pool.PickExcludingForRealm(pickTried, bareModel, realm)
++			acct = h.cfg.Pool.PickExcludingForRealmAllowed(pickTried, bareModel, realm, allowed)
+ 			if acct == nil && (rotateMode || budgetMode) {
+ 				// 所有号都在大请求窗口内：退化普通轮换，避免直接 503。
+-				acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
++				acct = h.cfg.Pool.PickExcludingForRealmAllowed(tried, bareModel, realm, allowed)
+ 			}
+ 		}
+ 		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
+@@ -858,8 +902,8 @@
+ 			// 只要另一个 realm 还有账号，全池判据就永远非空，自愈永不触发；而本次请求
+ 			// 的 realm 池已被负缓存全挡，于是固定 503（换任何模型都一样，逐个被打成
+ 			// 负缓存）。realm 为空时该变体退化为全池语义，单 realm 部署行为不变。
+-			if !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
+-				if n := h.cfg.Pool.ClearModelBlocks(bareModel); n > 0 {
++			if !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealmAllowed(bareModel, realm, allowed)) == 0 {
++				if n := h.cfg.Pool.ClearModelBlocksAllowed(bareModel, allowed); n > 0 {
+ 					modelBlocksCleared = true
+ 					tried = map[string]bool{}
+ 					log.Printf("WARN: [server] model=%s: all accounts blocked by 11102 negative cache, cleared %d and retrying (suspect transient upstream)", bareModel, n)
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -92,12 +92,13 @@
+ 	}
+ 
+ 	tried := map[string]bool{}
++	allowed := requestAllowedAccounts(r)
+ 	var lastBody string
+ 	var lastStatus int
+ 	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
+ 
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+-		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", "") // 无模型、无粘性、纯轮换
++		acct := h.cfg.Pool.PickExcludingForRealmAllowed(tried, "", "", allowed) // 无模型、无粘性、纯轮换
+ 		if acct == nil {
+ 			break
+ 		}
+diff --git a/internal/session/account_scope_test.go b/internal/session/account_scope_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/session/account_scope_test.go
+@@ -0,0 +1,33 @@
++package session
++
++import (
++	"testing"
++	"time"
++)
++
++func TestScopedStickyChecksCachedAndNewBindings(t *testing.T) {
++	r := routerWith(newCountingStore(), []string{"a", "b", "c"}, time.Minute)
++	var candidatesSeen []string
++	r.cfg.PickForModel = func(_ string, candidates []string) string {
++		candidatesSeen = append([]string(nil), candidates...)
++		return candidates[0]
++	}
++	r.Bind("same-session", "outside")
++	uid, ok := r.ResolveForModelAllowed("same-session", "model", map[string]bool{"b": true})
++	if !ok || uid != "b" {
++		t.Fatalf("old cached UID must be replaced within scope: %q %v", uid, ok)
++	}
++	if len(candidatesSeen) != 1 || candidatesSeen[0] != "b" {
++		t.Fatalf("weighted selector saw group-external UIDs: %v", candidatesSeen)
++	}
++	uid, ok = r.ResolveForModelAllowed("same-session", "model", map[string]bool{"c": true})
++	if !ok || uid != "c" {
++		t.Fatalf("changed group kept prior sticky account: %q %v", uid, ok)
++	}
++	if uid, ok := r.ResolveForModelAllowed("same-session", "model", map[string]bool{}); ok || uid != "" {
++		t.Fatalf("empty group must not allocate or preserve a binding: %q %v", uid, ok)
++	}
++	if uid, ok := r.ResolveForModel("legacy-session", "model"); !ok || uid == "" {
++		t.Fatal("unrestricted legacy resolver no longer allocates")
++	}
++}
+diff --git a/internal/session/session.go b/internal/session/session.go
+--- a/internal/session/session.go
++++ b/internal/session/session.go
+@@ -155,8 +155,14 @@
+ // 对其他模型仍可用（见 pool.healthyForModel 的模型级冷却豁免）。若只按账号级
+ // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
+ func (r *Router) ResolveForModel(key, model string) (string, bool) {
++	return r.ResolveForModelAllowed(key, model, nil)
++}
++
++// ResolveForModelAllowed intersects both cached bindings and new assignments
++// with the request's immutable account authorization, before weighted selection.
++func (r *Router) ResolveForModelAllowed(key, model string, allowed map[string]bool) (string, bool) {
+ 	now := time.Now()
+-	available := r.availableSet(model)
++	available := r.availableSetAllowed(model, allowed)
+ 
+ 	// ── Fast path: RLock 快查 ──────────────────────────────
+ 	r.mu.RLock()
+@@ -183,7 +189,7 @@
+ 		delete(r.entries, key) // 失效：清掉再分配
+ 	}
+ 
+-	uids := r.availableSlice(model)
++	uids := r.availableSliceAllowed(model, allowed)
+ 	if len(uids) == 0 {
+ 		return "", false
+ 	}
+@@ -299,12 +305,30 @@
+ 
+ // availableSet 把可用账号列表转集合（快路径命中校验用）。
+ func (r *Router) availableSet(model string) map[string]bool {
+-	uids := r.availableSlice(model)
++	return r.availableSetAllowed(model, nil)
++}
++
++func (r *Router) availableSetAllowed(model string, allowed map[string]bool) map[string]bool {
++	uids := r.availableSliceAllowed(model, allowed)
+ 	set := make(map[string]bool, len(uids))
+ 	for _, u := range uids {
+ 		set[u] = true
+ 	}
+ 	return set
++}
++
++func (r *Router) availableSliceAllowed(model string, allowed map[string]bool) []string {
++	uids := r.availableSlice(model)
++	if allowed == nil {
++		return uids
++	}
++	out := make([]string, 0, len(uids))
++	for _, uid := range uids {
++		if allowed[uid] {
++			out = append(out, uid)
++		}
++	}
++	return out
+ }
+ 
+ // availableSlice 安全调用可用账号函数（nil 函数视空池）。
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -84,6 +84,19 @@
+ 	return names
+ }
+ 
++// FetchGlobalModelsUncached probes only the authorized account. Request-scoped
++// catalogs must not read another account's cached catalog or poison that cache.
++func (c *Client) FetchGlobalModelsUncached(a *auth.Auth) ([]string, []ModelInfo) {
++	if !c.globalOn(a) {
++		return nil, nil
++	}
++	names, infos, _, _, err := c.probeGlobalModels(a)
++	if err != nil {
++		return nil, nil
++	}
++	return names, infos
++}
++
+ // FetchGlobalModelInfos 探测 global 账号的模型目录并返回全字段 ModelInfo 列表
+ // （global /v2 模型对象与 CN 同构，2026-09-15 真实账号 /v2 探测实证）。
+ // 与 FetchGlobalModels 共享同一次探测与缓存（names + infos 一体落缓存）：

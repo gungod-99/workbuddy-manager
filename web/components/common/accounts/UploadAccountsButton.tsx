@@ -6,7 +6,8 @@ import {Button} from '@/components/ui/button';
 import {useT} from '@/lib/i18n/provider';
 import {accountApi, errText} from '@/lib/api';
 import {notify} from '@/lib/toast';
-import type {UpstreamEndpoint} from '@/lib/types';
+import type {UpstreamEndpoint, WorkBuddyGroup} from '@/lib/types';
+import {isDefaultWbRuntime} from '@/lib/wb-groups';
 import {
   Dialog,
   DialogContent,
@@ -27,10 +28,16 @@ export function UploadAccountsButton({
   upstreamId,
   groups,
   onSuccess,
+  wbGroups,
+  wbGroupsReady = true,
+  defaultWbGroupId = null,
 }: {
   upstreamId?: number | null;
   groups: UpstreamEndpoint[];
   onSuccess?: () => void;
+  wbGroups?: WorkBuddyGroup[];
+  wbGroupsReady?: boolean;
+  defaultWbGroupId?: number | null;
 }) {
   const t = useT();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -38,12 +45,14 @@ export function UploadAccountsButton({
   const [busy, setBusy] = useState(false);
   const [overwrite, setOverwrite] = useState(false);
   const [exportGroup, setExportGroup] = useState('default');
+  const [importGroup, setImportGroup] = useState('keep');
+  useEffect(() => {if (open) setImportGroup(defaultWbGroupId == null ? 'keep' : String(defaultWbGroupId));}, [open, defaultWbGroupId]);
 
   useEffect(() => {
     setExportGroup(upstreamId == null ? 'default' : String(upstreamId));
   }, [upstreamId]);
 
-  const groupOptions = groups.filter((group) => !group.is_default && group.id != null);
+  const groupOptions = groups.filter((group) => !group.is_default && group.id != null && !isDefaultWbRuntime(group.id, groups));
   const selectedExportId = exportGroup === 'default' ? null : Number(exportGroup);
   const selectedExportGroup = exportGroup === 'default'
     ? undefined
@@ -51,9 +60,11 @@ export function UploadAccountsButton({
 
   async function upload(files: File[]) {
     if (!files.length || busy) return;
+    if (wbGroups !== undefined && !wbGroupsReady) {notify.err(t('wb.groups.loadFailed')); return;}
     setBusy(true);
     try {
-      const result = await accountApi.upload(files, upstreamId, overwrite);
+      const result = await accountApi.upload(files, upstreamId, overwrite, wbGroups === undefined || importGroup === 'keep'
+        ? undefined : importGroup === 'ungrouped' ? null : Number(importGroup));
       if (result.added.length || result.overwritten.length) {
         notify.ok(
           t('accounts.uploadDone'),
@@ -147,9 +158,19 @@ export function UploadAccountsButton({
                   />
                   {t('accounts.uploadAllowOverwrite')}
                 </label>
+                {wbGroups !== undefined && <div className="mt-3 space-y-2">
+                  <Select value={importGroup} disabled={busy || !wbGroupsReady} onValueChange={setImportGroup}>
+                    <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('wb.groups.label')}><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectItem value="keep">{t('wb.groups.importKeep')}</SelectItem>
+                      <SelectItem value="ungrouped">{t('wb.groups.ungrouped')}</SelectItem>
+                      {wbGroups.map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[11px] leading-5 text-muted-foreground">{t('wb.groups.importHint')}</p>
+                </div>}
                 <Button
                   className="mt-4 w-full rounded-full"
-                  disabled={busy}
+                  disabled={busy || (wbGroups !== undefined && !wbGroupsReady)}
                   onClick={() => inputRef.current?.click()}
                 >
                   <Upload className="h-4 w-4" />
@@ -165,11 +186,11 @@ export function UploadAccountsButton({
                   {t('accounts.exportAccountDesc')}
                 </p>
                 <Select value={exportGroup} onValueChange={setExportGroup} disabled={busy}>
-                  <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('accounts.exportGroup')}>
-                    <SelectValue placeholder={t('accounts.exportGroup')} />
+                  <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('wb.instances.export')}>
+                    <SelectValue placeholder={t('wb.instances.export')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="default">{t('accounts.groupDefault')}</SelectItem>
+                    <SelectItem value="default">{t('wb.instances.default')}</SelectItem>
                     {groupOptions.map((group) => (
                       <SelectItem key={group.id} value={String(group.id)}>
                         {group.name}{!group.auth_dir ? ` ${t('accounts.groupNoDirShort')}` : ''}

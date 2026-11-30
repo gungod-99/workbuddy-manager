@@ -46,6 +46,11 @@ venv
 .ref
 .devdata
 dev
+!dev/
+dev/*
+!dev/apply_upstream_patches.py
+!dev/upstream-patches/
+!dev/upstream-patches/*.patch
 
 # 编辑器 / 系统
 .DS_Store

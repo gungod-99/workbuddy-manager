@@ -7,8 +7,8 @@
 # - Python 默认取 Astral 的 python-build-standalone：CPython 3.11、Windows x64
 #   MSVC、install_only_stripped；优先解析最新匹配发行包，失败回退到固定的
 #   3.11.17+20261009。实际构建 URL 会在构建日志中打印，LICENSE.txt 必须随运行时保留。
-# - 上游网关从固定 Release 载体下载源码包，再用 Go 在本机编译 ./cmd/server；不下载
-#   上游预编译 wb2api.exe，upstream/LICENSE 随 payload 分发。
+# - 上游网关从固定 Release 载体下载源码包，严格应用本 Fork 全部补丁后再本机编译；
+#   需要 Git 与 Python 3.11+（优先复用预置运行时），upstream/LICENSE 随 payload 分发。
 # - 生成的安装器没有 Authenticode 代码签名，Windows SmartScreen 可能显示警告。
 # - 安装器本身不自动更新；新版本需要重新取得/构建安装器并覆盖安装，个人数据由安装器保留。
 #
@@ -39,7 +39,7 @@ $webCacheMeta = Join-Path $repoRoot '.tools\cache\web-build.json'
 $upstreamCacheMeta = Join-Path $repoRoot '.tools\cache\upstream-build.json'
 $buildScriptPath = Join-Path $scriptDir 'build.ps1'
 $WebBuildRecipeVersion = '3'
-$UpstreamBuildRecipeVersion = '2'
+$UpstreamBuildRecipeVersion = '3'
 $RuntimeBuildRecipeVersion = '3'
 
 $UpstreamSrcUrl = 'https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz'
@@ -352,14 +352,157 @@ function Find-GoToolchain {
     return $portable
 }
 
-# ── 2. 上游源码与 wb2api.exe ────────────────────────────────
+function Find-BuildPython($preferredRoot) {
+    $candidates = @()
+    foreach ($root in @($preferredRoot, $runtimeCachePython, (Find-LocalUvPython))) {
+        if ($root) {
+            $candidates += @{ executable = (Join-Path $root 'python.exe'); arguments = @() }
+        }
+    }
+    foreach ($name in @('python.exe', 'py.exe')) {
+        $command = Get-Command $name -ErrorAction SilentlyContinue
+        if ($command -and $command.Source -notmatch '[\\/]WindowsApps[\\/]') {
+            $prefix = if ($name -eq 'py.exe') { @('-3') } else { @() }
+            $candidates += @{ executable = $command.Source; arguments = $prefix }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate.executable -PathType Leaf)) { continue }
+        try {
+            $prefix = @($candidate.arguments)
+            & $candidate.executable @prefix -I -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>$null
+            if ($LASTEXITCODE -eq 0) { return $candidate }
+        } catch { }
+    }
+    throw 'WB 源码补丁需要 Python 3.11+。请预置 Python 运行时或安装构建用 Python；-SkipRuntime 不跳过补丁校验。'
+}
+
+function Prepare-WbUpstreamSource($sourceRoot, $preferredPythonRoot) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw 'WB 源码补丁需要 Git，请安装 Git for Windows 后重新构建。'
+    }
+    $python = Find-BuildPython $preferredPythonRoot
+    $prefix = @($python.arguments)
+    $program = @'
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from dev.apply_upstream_patches import MANIFEST_NAME, apply_patches
+from deploy.wb.prepare_source import digest, source_id
+source = Path(sys.argv[2])
+patches = Path(sys.argv[1]) / 'dev' / 'upstream-patches'
+for message in apply_patches(source, patches):
+    print(message, flush=True)
+expected = {patch.name: digest(patch) for patch in sorted(patches.glob('*.patch'))}
+manifest = json.loads((source / MANIFEST_NAME).read_text(encoding='utf-8'))
+if manifest != expected:
+    raise SystemExit('WB source patch manifest does not match this Fork; refusing to build')
+identifier = source_id(source)
+(source / '.upstream-id').write_text(identifier + '\n', encoding='utf-8', newline='\n')
+print('WB source ID: ' + identifier, flush=True)
+'@
+    & $python.executable @prefix -I -B -c $program $repoRoot $sourceRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw 'WB 补丁应用或源码标识校验失败，已中止构建，不会使用旧版网关继续打包。'
+    }
+}
+
+# ── 2. Python 运行时（项目缓存 → 网络预置 → 本机复用 → uv 兜底）
+$runtimeOk = $false
+$pyRoot = $null
+$uvExeStaged = $null
+if (-not $SkipRuntime) {
+    $requirementsHash = Get-RequirementsHash
+    $runtimeSourceUrl = Resolve-PythonRuntimeUrl
+
+    # 同一项目重复构建时直接复用已预装依赖的运行时，不访问下载源、不重复 pip install。
+    # requirements、Python 来源或运行时瘦身配方变化都会让缓存失效。
+    if (-not $RefreshRuntime) {
+        $cachedRuntime = Find-CachedPythonRuntime $requirementsHash $runtimeSourceUrl $RuntimeBuildRecipeVersion $buildScriptHash
+        if ($cachedRuntime) {
+            Write-Step ('复用项目 Python 运行时缓存：' + $cachedRuntime)
+            $pyRoot = $cachedRuntime
+            $runtimeOk = $true
+        }
+    }
+
+    if (-not $runtimeOk) {
+        # 2a. 网络下载 python-build-standalone（标准路径，可复现）
+        try {
+            $sourceUrl = $runtimeSourceUrl
+            Write-Step ('下载 Python 3.11 独立运行时（stripped）：' + $sourceUrl)
+            $tarPath = Join-Path $env:TEMP 'wb-python-runtime.tar.gz'
+            Invoke-Curl $sourceUrl $tarPath
+            $pyStage = Join-Path $env:TEMP ('wb-python-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory $pyStage -Force | Out-Null
+            & $TarExe -xzf $tarPath -C $pyStage
+            if ($LASTEXITCODE -ne 0) { throw 'Python 运行时解压失败' }
+            Remove-Item $tarPath -Force
+            $pyRoot = Join-Path $pyStage 'python'
+            if (-not (Test-Path (Join-Path $pyRoot 'python.exe'))) { throw 'Python 运行时结构异常（缺少 python.exe）' }
+            Prepare-PythonRuntime $pyRoot
+            $pyRoot = Save-PythonRuntimeCache $pyRoot $requirementsHash $sourceUrl $RuntimeBuildRecipeVersion $buildScriptHash
+            $runtimeOk = $true
+        } catch {
+            Write-Warn2 $_.Exception.Message
+            $pyRoot = $null
+        }
+    }
+
+    # 2b. 本机回退：复用 uv 管理的 Python（离线构建场景）
+    if (-not $runtimeOk) {
+        try {
+            $localPy = Find-LocalUvPython
+            if ($localPy) {
+                Write-Step ('网络不可用，复用本机 uv 管理的 Python：' + $localPy)
+                $pyStage = Join-Path $env:TEMP ('wb-python-' + [Guid]::NewGuid().ToString('N'))
+                New-Item -ItemType Directory $pyStage -Force | Out-Null
+                Copy-Tree $localPy (Join-Path $pyStage 'python')
+                $pyRoot = Join-Path $pyStage 'python'
+                Prepare-PythonRuntime $pyRoot
+                $pyRoot = Save-PythonRuntimeCache $pyRoot $requirementsHash ('local:' + $localPy) $RuntimeBuildRecipeVersion $buildScriptHash
+                $runtimeOk = $true
+            }
+        } catch {
+            Write-Warn2 $_.Exception.Message
+            $pyRoot = $null
+        }
+    }
+
+    if (-not $runtimeOk) {
+        Write-Warn2 'Python 运行时预置失败，安装包将改用 uv.exe 兜底（首次启动需联网准备环境）'
+    }
+}
+if (-not $runtimeOk) {
+    # 2c. uv.exe 兜底：本机已装的优先，网络下载次之
+    $uvSource = Find-LocalUv
+    if ($uvSource) {
+        Write-Step ('使用本机已有的 uv.exe 作为兜底运行时准备工具：' + $uvSource)
+        $uvExeStaged = $uvSource
+    } else {
+        Write-Step '下载 uv.exe（兜底运行时准备工具）…'
+        $uvZip = Join-Path $env:TEMP 'wb-uv.zip'
+        Invoke-Curl $UvUrl $uvZip
+        $uvTmp = Join-Path $env:TEMP ('wb-uv-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory $uvTmp -Force | Out-Null
+        Expand-Archive $uvZip $uvTmp -Force
+        Remove-Item $uvZip -Force
+        $uvExeStaged = Join-Path $uvTmp 'uv.exe'
+        if (-not (Test-Path $uvExeStaged)) { throw 'uv.exe 解压失败' }
+    }
+}
+
+
+
+# ── 3. 上游源码与 wb2api.exe ────────────────────────────────
 $upstreamDir = Join-Path $repoRoot 'upstream'
 $upstreamHashExcludeRegex = @(
-    '(^|/)(\.git|__pycache__|auths|data|logs?|tmp)(/|$)',
+    '(^|/)(\.git|__pycache__|auths(?:-[^/]*)?|data|logs?|tmp)(/|$)',
     '(^|/)(\.env(?:\..*)?|config\.json|users\.json|.*\.db(?:-wal|-shm)?|.*\.log)$',
     '(^|/)wb2api\.exe$'
 )
-$upstreamPayloadExcludeDirs = @('.git', '__pycache__', 'auths', 'data', 'logs', 'log', 'tmp')
+$upstreamPayloadExcludeDirs = @('.git', '__pycache__', 'auths', 'auths-*', 'data', 'logs', 'log', 'tmp')
 $upstreamPayloadExcludeFiles = @('.env', '.env.*', 'config.json', 'users.json', '*.db', '*.db-wal', '*.db-shm', '*.log')
 if (-not $SkipUpstream) {
     # 远端资产摘要才是「本地源码树是否最新」的依据。
@@ -402,6 +545,9 @@ if (-not $SkipUpstream) {
         Write-Step '上游源码树已与远端资产一致，跳过下载'
     }
     if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
+
+    Write-Step '应用并核对本 Fork 的全部 WB 补丁…'
+    Prepare-WbUpstreamSource $upstreamDir $pyRoot
 
     $upstreamExe = Join-Path $upstreamDir 'wb2api.exe'
     $upstreamSourceHash = Get-TreeHash $upstreamDir $upstreamHashExcludeRegex
@@ -461,93 +607,6 @@ if (-not $SkipUpstream) {
 }
 
 
-# ── 3. Python 运行时（项目缓存 → 网络预置 → 本机复用 → uv 兜底）
-$runtimeOk = $false
-$pyRoot = $null
-$uvExeStaged = $null
-if (-not $SkipRuntime) {
-    $requirementsHash = Get-RequirementsHash
-    $runtimeSourceUrl = Resolve-PythonRuntimeUrl
-
-    # 同一项目重复构建时直接复用已预装依赖的运行时，不访问下载源、不重复 pip install。
-    # requirements、Python 来源或运行时瘦身配方变化都会让缓存失效。
-    if (-not $RefreshRuntime) {
-        $cachedRuntime = Find-CachedPythonRuntime $requirementsHash $runtimeSourceUrl $RuntimeBuildRecipeVersion $buildScriptHash
-        if ($cachedRuntime) {
-            Write-Step ('复用项目 Python 运行时缓存：' + $cachedRuntime)
-            $pyRoot = $cachedRuntime
-            $runtimeOk = $true
-        }
-    }
-
-    if (-not $runtimeOk) {
-        # 3a. 网络下载 python-build-standalone（标准路径，可复现）
-        try {
-            $sourceUrl = $runtimeSourceUrl
-            Write-Step ('下载 Python 3.11 独立运行时（stripped）：' + $sourceUrl)
-            $tarPath = Join-Path $env:TEMP 'wb-python-runtime.tar.gz'
-            Invoke-Curl $sourceUrl $tarPath
-            $pyStage = Join-Path $env:TEMP ('wb-python-' + [Guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory $pyStage -Force | Out-Null
-            & $TarExe -xzf $tarPath -C $pyStage
-            if ($LASTEXITCODE -ne 0) { throw 'Python 运行时解压失败' }
-            Remove-Item $tarPath -Force
-            $pyRoot = Join-Path $pyStage 'python'
-            if (-not (Test-Path (Join-Path $pyRoot 'python.exe'))) { throw 'Python 运行时结构异常（缺少 python.exe）' }
-            Prepare-PythonRuntime $pyRoot
-            $pyRoot = Save-PythonRuntimeCache $pyRoot $requirementsHash $sourceUrl $RuntimeBuildRecipeVersion $buildScriptHash
-            $runtimeOk = $true
-        } catch {
-            Write-Warn2 $_.Exception.Message
-            $pyRoot = $null
-        }
-    }
-
-    # 3b. 本机回退：复用 uv 管理的 Python（离线构建场景）
-    if (-not $runtimeOk) {
-        try {
-            $localPy = Find-LocalUvPython
-            if ($localPy) {
-                Write-Step ('网络不可用，复用本机 uv 管理的 Python：' + $localPy)
-                $pyStage = Join-Path $env:TEMP ('wb-python-' + [Guid]::NewGuid().ToString('N'))
-                New-Item -ItemType Directory $pyStage -Force | Out-Null
-                Copy-Tree $localPy (Join-Path $pyStage 'python')
-                $pyRoot = Join-Path $pyStage 'python'
-                Prepare-PythonRuntime $pyRoot
-                $pyRoot = Save-PythonRuntimeCache $pyRoot $requirementsHash ('local:' + $localPy) $RuntimeBuildRecipeVersion $buildScriptHash
-                $runtimeOk = $true
-            }
-        } catch {
-            Write-Warn2 $_.Exception.Message
-            $pyRoot = $null
-        }
-    }
-
-    if (-not $runtimeOk) {
-        Write-Warn2 'Python 运行时预置失败，安装包将改用 uv.exe 兜底（首次启动需联网准备环境）'
-    }
-}
-if (-not $runtimeOk) {
-    # 3c. uv.exe 兜底：本机已装的优先，网络下载次之
-    $uvSource = Find-LocalUv
-    if ($uvSource) {
-        Write-Step ('使用本机已有的 uv.exe 作为兜底运行时准备工具：' + $uvSource)
-        $uvExeStaged = $uvSource
-    } else {
-        Write-Step '下载 uv.exe（兜底运行时准备工具）…'
-        $uvZip = Join-Path $env:TEMP 'wb-uv.zip'
-        Invoke-Curl $UvUrl $uvZip
-        $uvTmp = Join-Path $env:TEMP ('wb-uv-' + [Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory $uvTmp -Force | Out-Null
-        Expand-Archive $uvZip $uvTmp -Force
-        Remove-Item $uvZip -Force
-        $uvExeStaged = Join-Path $uvTmp 'uv.exe'
-        if (-not (Test-Path $uvExeStaged)) { throw 'uv.exe 解压失败' }
-    }
-}
-
-
-
 # ── 4. 组装 payload 暂存目录 ────────────────────────────────
 Write-Step '组装 payload…'
 New-Item -ItemType Directory $stageDir -Force | Out-Null
@@ -555,6 +614,10 @@ New-Item -ItemType Directory $stageDir -Force | Out-Null
 Copy-Tree (Join-Path $repoRoot 'server') (Join-Path $stageDir 'server') @('__pycache__') @('*.pyc')
 Copy-Tree (Join-Path $repoRoot 'web\out') (Join-Path $stageDir 'web\out')
 Copy-Tree (Join-Path $repoRoot 'deploy') (Join-Path $stageDir 'deploy')
+$stageDev = Join-Path $stageDir 'dev'
+New-Item -ItemType Directory $stageDev -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $repoRoot 'dev\apply_upstream_patches.py') -Destination $stageDev
+Copy-Tree (Join-Path $repoRoot 'dev\upstream-patches') (Join-Path $stageDev 'upstream-patches')
 
 # windows\ 只带运行所需脚本（不携带 launcher 构建工具自身）
 $winScripts = @('start.cmd', 'stop.cmd', 'update.cmd', 'start.ps1', 'stop.ps1', 'update.ps1',

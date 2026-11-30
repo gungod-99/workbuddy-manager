@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import io
 import json
@@ -22,7 +23,7 @@ from ..services import (
 )
 from ..services.realm import realm_of, supports_checkin
 from ..services import taskpacing
-from ..services import platforms
+from ..services import platforms, wb_groups
 
 logger = logging.getLogger('workbuddy.accounts')
 
@@ -42,6 +43,13 @@ def _export_account_name(path: Path) -> str:
 
 class _InvalidUploadProxy(ValueError):
     pass
+
+
+def _require_account_destination(group: dict) -> None:
+    if (not group.get('is_default') and upstreamsvc._same_base(
+            group.get('base_url'), upstreamsvc.default_upstream().get('base_url'))):
+        raise HTTPException(409, detail='该旧上游与默认账号池使用同一个服务地址，'
+                            '请在默认账号池添加账号并选择 WB 逻辑分组；旧上游目录不会被加载')
 
 
 def _uploaded_account(raw: object, filename: str) -> dict:
@@ -185,7 +193,27 @@ async def upload_accounts(
 ) -> dict:
     """Import one or more account JSON files, preserving the existing account flow."""
     group = _group(upstream_id)
+    _require_account_destination(group)
     auth_dir = _require_dir(group)
+    form = await request.form()
+    logical_group = wb_groups.UNSET
+    if 'wb_group_id' in form:
+        raw_group = form['wb_group_id']
+        if not isinstance(raw_group, str):
+            raise HTTPException(400, detail='wb_group_id 必须是分组编号或空字符串')
+        if raw_group == '':
+            logical_group = None
+        elif raw_group.isascii() and raw_group.isdecimal() and int(raw_group) > 0:
+            logical_group = int(raw_group)
+        else:
+            raise HTTPException(400, detail='wb_group_id 必须是正整数或空字符串')
+        if not wb_groups.primary_directory(auth_dir):
+            raise HTTPException(400, detail='WB 逻辑分组仅用于默认账号池')
+        if logical_group is not None:
+            try:
+                wb_groups.require_group(logical_group)
+            except ValueError as exc:
+                raise HTTPException(400, detail=str(exc)) from exc
     uploaded: list[dict] = []
     added: list[dict] = []
     overwritten: list[dict] = []
@@ -220,17 +248,17 @@ async def upload_accounts(
                             config.account_proxy({'proxy': account['proxy']})
                         except ValueError as exc:
                             raise _InvalidUploadProxy(str(exc)) from exc
-                    filename, existed = tencent.write_auth_file(
-                        account, auth_dir, allow_overwrite=overwrite)
-                    # Preserve per-account metadata that write_auth_file intentionally does not
-                    # accept from the login flow.
-                    path = auth_dir / filename
-                    saved = json.loads(path.read_text(encoding='utf-8'))
-                    if account['device_token']:
-                        saved['device_token'] = account['device_token']
-                    if account['proxy']:
-                        saved['proxy'] = account['proxy']
-                    tencent._atomic_write_json(path, saved)
+                    with wb_groups.account_write(account['uid'], auth_dir, logical_group) as write_dir:
+                        filename, existed = tencent.write_auth_file(
+                            account, write_dir, allow_overwrite=overwrite)
+                        # Preserve metadata not accepted from the login flow.
+                        path = Path(write_dir) / filename
+                        saved = json.loads(path.read_text(encoding='utf-8'))
+                        if account['device_token']:
+                            saved['device_token'] = account['device_token']
+                        if account['proxy']:
+                            saved['proxy'] = account['proxy']
+                        tencent._atomic_write_json(path, saved)
                     if not existed:
                         db.record_account_added(account['uid'], auth_dir)
                     reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
@@ -394,11 +422,13 @@ def _prune_login_polls() -> None:
         # 目标账号（重登）也要随 state 一起清：它是按张码记的，码过期后留着
         # 就是一条永远用不上的记账（长期运行会缓慢增长）。
         _login_targets.pop(st, None)
+        wb_groups.release_login(st)
     # 「等重试落盘」的备忘也要按同样的 TTL 清（它没有 _login_polls 条目，
     # 上面那轮扫不到它）
     for st in [k for k, v in _login_ready.items() if now - float(v[3]) > _LOGIN_RESULT_TTL]:
         _login_ready.pop(st, None)
         _login_targets.pop(st, None)
+        wb_groups.release_login(st)
 
 
 def _today_start() -> int:
@@ -769,6 +799,8 @@ async def list_accounts(upstream_id: int | None = Query(None),
     # 逐账号记录（它只打一行汇总），所以首次进入面板时可能显示未签到，
     # 手动点一次拿到 10001 后就归位了 —— 这一点在界面上如实说明。
     done_today = db.checkin_done_since(_today_start())
+    if base_dir is not None and wb_groups.primary_directory(base_dir):
+        wb_groups.annotate(accounts)
     for a in accounts:
         uid = str(a.get('uid') or '')
         a['note'] = notes.get(uid, '')
@@ -970,6 +1002,7 @@ async def auth_start(
     # 分组在这里只做**提前校验**：真正的落盘发生在 auth/poll（那里也要带
     # 同一个分组）。先拒掉不存在的分组，用户不会扫完码才发现目标分组没了。
     group = _group(upstream_id)
+    _require_account_destination(group)
     raw = realm
     if isinstance(body, dict) and body.get('realm') is not None:
         raw = str(body.get('realm'))
@@ -998,6 +1031,14 @@ async def auth_start(
     if isinstance(body, dict) and body.get('region') is not None:
         raw_region = str(body.get('region'))
     reg = str(raw_region or '').strip() or None
+    login_ticket = None
+    if target is None and isinstance(body, dict) and 'wb_group_id' in body:
+        if not wb_groups.primary_directory(_require_dir(group)):
+            raise HTTPException(400, detail='WB 逻辑分组仅用于默认账号池')
+        try:
+            login_ticket = wb_groups.reserve_login(body['wb_group_id'], tencent.STATE_TTL)
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
     try:
         proxy_name = target['proxy'] if target is not None else config.DEFAULT_ACCOUNT_PROXY
         if isinstance(body, dict) and 'proxy' in body:
@@ -1012,6 +1053,9 @@ async def auth_start(
         # 起后台轮询：前端是否被节流都不影响检测节奏（见文件上方说明）
         st = str(out.get('state') or '')
         if st:
+            if login_ticket is not None:
+                wb_groups.bind_login(login_ticket, st)
+                login_ticket = None
             if target is not None:
                 # 与 state 绑定：前台轮询、后台轮询（同一个 auth_poll）都据此校验
                 _login_targets[st] = target['uid']
@@ -1030,6 +1074,9 @@ async def auth_start(
         return out
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        if login_ticket is not None:
+            wb_groups.release_login(login_ticket)
 
 
 @router.get('/auth/poll')
@@ -1075,6 +1122,10 @@ async def auth_poll(
         r = 'global' if str(realm).strip().lower() == 'global' else 'cn'
     ready = _login_ready.get(state)
     if ready is not None:
+        if time.time() - ready[3] > _LOGIN_RESULT_TTL:
+            _login_ready.pop(state, None)
+            wb_groups.release_login(state)
+            return {'status': 'expired'}
         # 上次已经拿到授权、只是没落盘：直接重试落盘（不再问腾讯——那边可能已经
         # 不再报 ready，继续问只会让用户一直「等待中」）。
         memo_result, memo_realm, memo_msg = ready[0], ready[1], ready[2]
@@ -1087,6 +1138,8 @@ async def auth_poll(
         # 不转的话界面上只有一句英文 500，用户看不出「是线路的问题、该换线路」。
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if result.get('status') != 'ready':
+        if result.get('status') in ('expired', 'invalid'):
+            wb_groups.release_login(state)
         return result
 
     realm_of_result = result.get('realm') or 'cn'
@@ -1328,6 +1381,7 @@ def _reject_wrong_account(state: str, result: dict, group: dict) -> dict | None:
     # 这张码已经用过（腾讯侧授权已完成），留着只会让用户在同一张码上继续轮询；
     # 丢掉它，界面重新发一张、重新扫。
     tencent.drop_state(state)
+    wb_groups.release_login(state)
     _login_targets.pop(state, None)
     _provisioned_states.pop(state, None)
     _login_ready.pop(state, None)
@@ -1425,9 +1479,13 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
     # 权限不对（宝塔/1Panel 用 root 装、却以别的 uid 跑），而那个错误的原文
     # 只有一行 PermissionError，用户看不出「该 chown 哪个目录」。
     group = group or upstreamsvc.default_upstream()
+    _require_account_destination(group)
     auth_dir = _group_dir(group)
     try:
-        filename, existed = tencent.write_auth_file(result, auth_dir)
+        with wb_groups.account_write(str(result['uid']), auth_dir, wb_groups.login_assignment(state)) as write_dir:
+            filename, existed = tencent.write_auth_file(result, write_dir)
+    except wb_groups.WBGroupError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     except ValueError as exc:
         # uid 形态异常（`write_auth_file` 会校验后才拼文件名）。这不是权限问题，
         # 给「去 chown」的提示会把用户引到错方向 —— 如实说明是上游返回的数据异常。
@@ -1470,6 +1528,7 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
 
     # 账号已确实落盘，这时才丢 state（成功路径的收尾）
     tencent.drop_state(state)
+    wb_groups.release_login(state)
     _provisioned_states.pop(state, None)
     _login_targets.pop(state, None)
 
@@ -3125,19 +3184,30 @@ async def account_delete(filename: str, upstream_id: int | None = Query(None),
                          user: dict = Depends(security.require_session_admin)) -> dict:
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    # 删之前先取 uid：快照按 uid 登记，文件没了就查不到是哪条要清（issue #404）。
-    uid = ''
+    primary = wb_groups.primary_directory(base_dir)
+    from ..services.filelock import file_lock
     try:
-        raw = _load(filename, base_dir)
-        uid = str((raw.get('account') or {}).get('uid') or '')
-    except HTTPException:
-        uid = ''
-    try:
-        removed = wb2api.delete_auth_account(filename, base_dir)
+        target = wb2api._safe_file(filename, base_dir)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not removed:
-        raise HTTPException(status_code=404, detail='账号文件不存在')
+    # Use the same DB → file order as grouped publication. No Manager reader can
+    # sign a membership snapshot between deleting its file and clearing the UID.
+    with db._lock if primary else contextlib.nullcontext():
+        with file_lock(target):
+            uid = ''
+            try:
+                raw = _load(filename, base_dir)
+                uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '')
+            except HTTPException:
+                pass
+            try:
+                removed = wb2api.delete_auth_account(filename, base_dir)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if not removed:
+                raise HTTPException(status_code=404, detail='账号文件不存在')
+            if uid and primary:
+                wb_groups.forget(uid)
     if uid:
         creditsvc.forget(uid)
     _invalidate_account_cache(group)
@@ -3182,6 +3252,8 @@ async def account_move(
         raise HTTPException(status_code=400, detail='源分组与目标分组相同，无需移动')
     src_dir = _require_dir(src)
     dst_dir = _require_dir(dst)
+    _require_account_destination(src)
+    _require_account_destination(dst)
 
     # 找到磁盘上的真实文件（两种形态都试，与 read_account_file_any 同口径）
     name = str(filename)
@@ -3216,6 +3288,8 @@ async def account_move(
     except Exception:  # noqa: BLE001 —— 读不出 uid 不影响移动，只是少了重载收尾
         uid = ''
     db.move_account_added(uid, src_dir, dst_dir)
+    if uid and wb_groups.primary_directory(src_dir) and not wb_groups.primary_directory(dst_dir):
+        wb_groups.forget(uid)
     # 源分组少一个、目标分组多一个：两份列表缓存都要作废（issue #444）。
     _invalidate_account_cache(src)
     _invalidate_account_cache(dst)

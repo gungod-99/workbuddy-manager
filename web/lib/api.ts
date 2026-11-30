@@ -291,9 +291,10 @@ export const accountApi = {
     });
     return response.data;
   },
-  upload: (files: File[], upstreamId?: number | null, overwrite = false) => {
+  upload: (files: File[], upstreamId?: number | null, overwrite = false, wbGroupId?: number | null) => {
     const body = new FormData();
     files.forEach((file) => body.append('files', file, file.name));
+    if (wbGroupId !== undefined) body.append('wb_group_id', wbGroupId == null ? '' : String(wbGroupId));
     const group = groupQs(upstreamId);
     const separator = group ? '&' : '?';
     return http.post<{
@@ -321,9 +322,10 @@ export const accountApi = {
    * 账号、扫到的账号必须就是它、落盘就地写它已有的那份文件。不传 = 添加新账号。
    */
   start: (realm: Realm = 'cn', upstreamId?: number | null, region?: string,
-          proxy?: string, uid?: string) =>
+          proxy?: string, uid?: string, wbGroupId?: number | null) =>
     post<AuthStartResult>(
-      '/api/auth/start' + groupQs(upstreamId), {realm, region, proxy, uid}),
+      '/api/auth/start' + groupQs(upstreamId), {realm, region, proxy, uid,
+        ...(wbGroupId === undefined ? {} : {wb_group_id: wbGroupId})}),
   /** 轮询扫码结果。region 仅国际版需要（新号必须先做地区注册） */
   poll: (state: string, realm?: Realm, region?: string, upstreamId?: number | null) =>
     get<{
@@ -540,6 +542,15 @@ export const upstreamApi = {
                         upstreamId == null ? undefined : {upstream_id: upstreamId}),
   /** 上游模型简表；realm 非空时只返回该版本的条目 */
   models: (realm?: Realm) => get<ModelListResponse>('/api/models', {realm}),
+};
+
+export const workbuddyGroupsApi = {
+  groups: () => get<{groups: import('./types').WorkBuddyGroup[]}>('/api/wb/groups'),
+  createGroup: (name: string) => post<import('./types').WorkBuddyGroup>('/api/wb/groups', {name}),
+  renameGroup: (id: number, name: string) => patch<import('./types').WorkBuddyGroup>(`/api/wb/groups/${id}`, {name}),
+  deleteGroup: (id: number) => del<{ok: boolean}>(`/api/wb/groups/${id}`),
+  assignGroup: (accountUids: string[], groupId: number | null) => put<{ok: boolean}>(
+    '/api/wb/accounts/group', {account_uids: accountUids, group_id: groupId}),
 };
 
 export const codeartsApi = {

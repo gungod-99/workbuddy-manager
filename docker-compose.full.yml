@@ -9,7 +9,7 @@
 # 与 docker-compose.yml 的区别（选一个用，不要混）：
 #   · docker-compose.yml        从本分支构建管理端和 CA；WB 上游由你自己部署。
 #   · docker-compose.full.yml   **本文件**：从本分支构建管理端和 CA，同时启动 WB
-#                               官方镜像；不需要在宿主机准备 WB 源码或挂 docker.sock。
+#                               本分支的 WB 账号分组网关；不需要挂 docker.sock。
 #
 # 为什么这样就不需要源码：
 #   · 任务脚本：管理端镜像构建期已从上游镜像取了一份（/app/upstream/scripts），
@@ -106,7 +106,10 @@ services:
       start_period: 10s
 
   workbuddy2api:
-    image: ${WB_UPSTREAM_IMAGE:-ghcr.io/ithtelab/workbuddy2api:latest}
+    build:
+      context: .
+      dockerfile: deploy/wb/Dockerfile
+    image: ${WB_SCOPED_UPSTREAM_IMAGE:-workbuddy2api:wb-ca}
     container_name: workbuddy2api
     restart: unless-stopped
     # 等管理端健康后再起：管理端会在启动时生成 config.json 与 auths/、data/ 目录，
