@@ -56,7 +56,7 @@ test('HTTP contract requires gateway authorization and a valid signature before 
     const capability = await fetch(base + path, {headers: headers(['codearts-a'], path)});
     assert.equal(capability.status, 200);
     assert.equal(capability.headers.get('x-wb-ca-scope'), 'v1');
-    assert.deepEqual(await capability.json(), {version: 1});
+    assert.deepEqual(await capability.json(), {version: 1, balancing: 1});
     assert.equal((await fetch(base + path)).status, 403);
     assert.equal((await fetch(base + path, {headers: {'X-WB-CA-Scope': sign([], path)}})).status, 403);
     const responses = await Promise.all(['a', 'b'].map((name) => fetch(base + '/v1/chat/completions', {

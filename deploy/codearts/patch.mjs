@@ -59,7 +59,26 @@ export function patchLibrary(app) {
         if ([...result.matchAll(pattern)].length !== 1) throw new Error('CA account candidate contract changed');
         result = result.replace(pattern, '$1\n            .filter(wbScopeAllows)');
       }
+      result = replaceOnce(result,
+        '    rotationStartId) {\n        const candidates = this.candidateAccounts(provider, modelId, excludeAccountIds);',
+        '    rotationStartId) {\n        const wbRouted = wbPickRoutingAccount(this, provider, modelId, excludeAccountIds);\n        if (wbRouted !== undefined) return await wbRouted;\n        const candidates = this.candidateAccounts(provider, modelId, excludeAccountIds);', 'account routing');
+      result = importOnce(result, "import {pickRoutingAccount as wbPickRoutingAccount} from './wb-account-scope.mjs';\n");
       return importOnce(result, "import {scopeAllows as wbScopeAllows} from './wb-account-scope.mjs';\n");
+    }},
+    {path: join(library, 'llm-adapter.js'), transform(original) {
+      let result = replaceOnce(original,
+        '    async *stream(options) {\n        let credential = await this.options.resolveCredential(options.model, options.sessionId);',
+        '    async *stream(options) {\n        wbStartRouting(options.model);\n        const wbIds = wbRoutingIds(this.chatId, this.sessionId);\n        let credential = await this.options.resolveCredential(options.model, options.sessionId);', 'adapter request identities');
+      result = replaceOnce(result, '            prompt_cache_key: this.sessionId,',
+        '            prompt_cache_key: wbIds.cacheKey,', 'adapter cache identity');
+      result = replaceOnce(result, "            headers.set('Chat-Id', this.chatId);",
+        "            headers.set('Chat-Id', wbIds.chatId);", 'adapter chat identity');
+      result = replaceOnce(result, "            headers.set('Session-Id', this.sessionId);",
+        "            headers.set('Session-Id', wbIds.sessionId);", 'adapter task identity');
+      result = replaceOnce(result,
+        '    async queryQueueStatus(credential, model, signal) {\n        const url = `${QUEUE_STATUS_BASE}?model=${encodeURIComponent(model)}&task_id=${encodeURIComponent(this.sessionId)}`;',
+        '    async queryQueueStatus(credential, model, signal) {\n        const wbIds = wbRoutingIds(this.chatId, this.sessionId);\n        const url = `${QUEUE_STATUS_BASE}?model=${encodeURIComponent(model)}&task_id=${encodeURIComponent(wbIds.sessionId)}`;', 'adapter queue identity');
+      return importOnce(result, "import {routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n");
     }},
     {path: join(app, 'dist-server/modules/gateway/gateway.controller.js'), transform(original) {
       let result = replaceOnce(original, '        let upstream;\n        try {',
@@ -84,14 +103,14 @@ export function patchLibrary(app) {
   const helpers = [
     [join(library, 'wb-account-scope.mjs'), readFileSync(join(here, 'account-scope.mjs'))],
     [join(library, 'wb-sse-keepalive.mjs'), readFileSync(join(here, 'sse-keepalive.mjs'))],
-    [join(dirname(staged[2].path), 'wb-proxy-lifecycle.mjs'), readFileSync(join(here, 'proxy-lifecycle.mjs'))],
+    [join(app, 'dist-server/modules/gateway/wb-proxy-lifecycle.mjs'), readFileSync(join(here, 'proxy-lifecycle.mjs'))],
   ];
   for (const target of staged) {
     if (target.result !== target.original && !existsSync(target.path + '.wb-original')) copyFileSync(target.path, target.path + '.wb-original');
   }
   for (const [path, content] of helpers) write(path, content);
   for (const target of staged) if (target.result !== target.original) write(target.path, target.result);
-  return {version: 2, patched: staged.filter((target) => target.result !== target.original).length, library};
+  return {version: 3, patched: staged.filter((target) => target.result !== target.original).length, library};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

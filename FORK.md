@@ -9,6 +9,7 @@
 - WB、CA（华为云 CodeArts）账号与页面分开；创建密钥时选择平台，隔离模型、上游、日志、用量与实时统计。
 - CA 账号由官方 [codearts2api](https://github.com/zhuweiyou/codearts2api) 管理，Manager 通过受保护的内部 RPC 接入，不复制官方账号业务逻辑。
 - CA 账号分组、添加时选择分组、批量移动账号；CA 密钥可限定只使用一个分组，首次选号和失败重试均受限制。
+- CA 新会话按允许的账号池轮询，同一会话保持账号；同一密钥的不同会话可以同时推理，每次请求使用独立的上游任务标识。
 - Linux 安装脚本自动安装官方 CA 运行环境和分组组件；Compose 自动构建并启动 CA 服务，通过私有连接文件接入 Manager。
 - CA 流式请求立即发送响应头并每 15 秒发送 SSE 保活；客户端断开后取消内部转发。CA 推理使用独立等待配置，网络异常保留具体类型。
 - CA 授权链接与回调登录、账号启停与续期、积分余额和套餐详情、手动领取，以及官方每日自动领取设置。
@@ -37,11 +38,12 @@ npm run build:export
 cd ..
 python -m pytest -q server/tests
 node --experimental-strip-types --test web/lib/codearts-dashboard.test.mjs web/lib/codearts-login.test.mjs web/lib/clipboard.test.mjs
-node --test deploy/codearts/account-scope.test.mjs
-node --test deploy/codearts/sse-keepalive.test.mjs
+node --test deploy/codearts/account-scope.test.mjs deploy/codearts/account-routing.test.mjs deploy/codearts/sse-keepalive.test.mjs deploy/codearts/adapter-routing.test.mjs
 ```
 
 前端构建产物、依赖目录、运行日志、账号授权、用户数据库和真实配置均不提交到 Git。已有环境请继续使用原来的数据目录；合并代码前先备份数据库和账号文件。
+
+涉及实际官方运行组件的 Node 集成测试需要将 `WB_CA_TEST_APP` 指向完整、兼容的 codearts2api 安装目录；测试会复制到临时目录后打补丁。未设置时相关测试会跳过，不能据此认定官方组件集成通过。
 
 ## CA 服务接入
 
@@ -100,9 +102,33 @@ CA 账号状态保存在 `codearts-data` 命名卷，Manager 私有连接文件�
 
 在 **CA → 账号 → 管理分组** 新建分组，添加账号时选择分组，或在账号表格中单独/批量移动账号。每个账号最多属于一个组；未分组账号仍可被选择“全部 CA 账号”的密钥使用。
 
-在 **密钥 → 平台 CA → 可使用的账号分组** 选择指定分组，保存后立即生效。留为“全部 CA 账号”延续旧密钥行为。组内没有可用账号、分组不存在或分组组件未安装时会返回 503，不会退回全部账号池。每组最多支持 200 个同时可用账号。仍绑定账号或密钥的分组不能删除，需先移动账号、修改密钥。
+在 **密钥 → 平台 CA → 可使用的账号分组** 选择指定分组，保存后立即生效。留为“全部 CA 账号”时使用全部可用 CA 账号作为候选。组内没有可用账号、分组不存在或分组组件未安装时会返回 503，不会退回全部账号池。每组最多支持 200 个同时可用账号。仍绑定账号或密钥的分组不能删除，需先移动账号、修改密钥。
 
 分组存储在 Manager 数据库；网关通过签名的请求范围，在每次选号和失败重试中筛选候选账号。该扩展使用请求独立的上下文，不会通过临时全局停用账号影响其他并发请求。官方 v0.1.12 的依赖版本固定为 `a1bd1124d6a16ef50aa8a3b2ad99e39330beb215`，安装器发现接口或版本不兼容会停止。升级官方 CA 时必须重新验证扩展，不能直接替换后忽略校验。
+
+### CA 会话轮询与并发
+
+通过 Manager 发起的 CA 推理采用会话绑定：同一密钥下，新会话在允许且可用的账号中按 A → B → C 顺序轮询，当前会话的后续请求继续使用已绑定账号。相同候选账号池共享轮询游标，不同密钥各自保存会话绑定。绑定每次活动后续期 30 分钟；闲置到期或 CA 服务重启后，下一次请求重新选号。
+
+已绑定账号停用、受策略限制、对当前模型限流或推理失败需要换号时，在该密钥允许的候选池中重新选择，成功替代的账号成为后续绑定。指定分组的密钥始终限定在组内；候选池耗尽时返回错误。此调度不会自动启用账号或修改密钥、分组设置。
+
+客户端应为每个新会话生成稳定且不同的 `X-WB-Session-ID`，并在该会话的所有请求中复用，例如：
+
+```bash
+curl "$MANAGER_BASE/v1/chat/completions" \
+  -H "Authorization: Bearer $CA_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'X-WB-Session-ID: conversation-a' \
+  --data-binary @request.json
+```
+
+新开另一个会话时将上面的标识改为 `conversation-b`。Manager 优先读取 `X-WB-Session-ID`，也兼容 `X-Conversation-ID`、`X-Session-ID`、请求正文或 `metadata` 中的 `conversation_id` / `conversationId` / `session_id` / `sessionId` / `conversation` / `session`，以及 `prompt_cache_key`。标识经 HMAC 后传给内部网关；固定的 `user` 或 `metadata.user_id` 不作为会话标识。
+
+未提供显式会话标识时，Manager 使用转换后消息中的首条用户文本与图片摘要识别会话，后续追加历史不会改变绑定。因此，相同密钥下两个首条用户消息相同、且都没有显式标识的新会话无法区分；需要分别轮询时应发送不同的 `X-WB-Session-ID`。既没有显式标识、也没有可用首条用户消息时，每次请求均轮询。
+
+同一密钥没有串行推理队列，不同会话可以同时进入上游请求。上游 `Chat-Id` 和提示缓存标识按会话保持稳定，每次请求使用独立的 `Session-Id`，对应队列查询也使用该请求的任务 ID，避免不同请求共用任务标识。同一会话的并发请求仍保持同一账号；实际吞吐仍受华为云账号额度、模型容量、限流和排队影响。
+
+安装补丁版本为 3。所有 CA 推理均携带签名范围，包括未指定分组的密钥；Manager 要求内部能力接口同时返回 `X-WB-CA-Scope: v1` 与 `{ "version": 1, "balancing": 1 }`。缺少新组件、版本不匹配或能力检查失败时返回 503，必须配套更新 Manager 与 CA 扩展后再使用。
 
 Windows 的 Manager 仍需单独提供兼容 CA 服务，推荐使用上述 Compose 组合；原生自动安装器仅支持 Linux/systemd。
 

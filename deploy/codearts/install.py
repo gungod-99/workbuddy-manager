@@ -185,7 +185,9 @@ def scope_health(base: str, admin: str, gateway: str) -> None:
     request = urllib.request.Request(base + path, headers={
         'Authorization': 'Bearer ' + gateway, 'X-WB-CA-Scope': (payload + b'.' + signature).decode()})
     with urllib.request.urlopen(request, timeout=5) as response:
-        if response.headers.get('x-wb-ca-scope') != 'v1' or json.load(response).get('version') != 1:
+        capability = json.load(response)
+        if (response.headers.get('x-wb-ca-scope') != 'v1' or capability.get('version') != 1
+                or capability.get('balancing') != 1):
             raise RuntimeError('CA account scope capability check failed')
 
 
@@ -197,7 +199,7 @@ def restore_on_failure(destination: Path, connection: Path, unit: Path):
     if not library.is_relative_to((destination / 'app').resolve()):
         raise ValueError('CA dependency escaped its application directory')
     gateway = destination / 'app/dist-server/modules/gateway'
-    paths = [library / 'account-pool.js', library / 'openai-gateway/server.js',
+    paths = [library / 'account-pool.js', library / 'openai-gateway/server.js', library / 'llm-adapter.js',
              library / 'wb-account-scope.mjs', library / 'wb-sse-keepalive.mjs',
              gateway / 'gateway.controller.js', gateway / 'wb-proxy-lifecycle.mjs', connection, unit]
     saved = {}

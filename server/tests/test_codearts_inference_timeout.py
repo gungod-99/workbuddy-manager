@@ -15,7 +15,7 @@ import pytest
 from server import config, db
 from server.routers import anthropic, gateway, responses
 from server.services import codearts
-from server.tests.test_codearts_platform import context, create, request_body
+from server.tests.test_codearts_platform import capability_response, context, create, request_body
 
 
 @pytest.mark.parametrize('route', ['/v1/chat/completions', '/v2/chat/completions',
@@ -30,13 +30,16 @@ def test_platform_timeout_and_empty_transport_errors(context, monkeypatch, route
     sent = []
 
     def fail(request):
+        response = capability_response(request)
+        if response is not None:
+            return response
         sent.append(request)
         assert request.extensions['timeout']['read'] == expected
         assert request.extensions['timeout']['connect'] == 5
         raise error_type('', request=request)
 
     def client(timeout, **kwargs):
-        assert timeout == expected
+        assert timeout == (10 if kwargs.get('lane') == 'codearts-scope' else expected)
         return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=kwargs['connect']),
                                  transport=httpx.MockTransport(fail), trust_env=False)
 
@@ -123,6 +126,9 @@ def test_ca_comments_survive_translation_without_changing_model_events(
                     yield frame
 
     def reply(request):
+        response = capability_response(request)
+        if response is not None:
+            return response
         return httpx.Response(200, stream=Stream(), headers={'content-type': 'text/event-stream'})
 
     monkeypatch.setattr(config, 'http_client', lambda *a, **kw:
@@ -188,6 +194,9 @@ def _timed_stream(context, monkeypatch, route, selected, frames):
     stream = Stream()
 
     def reply(request):
+        response = capability_response(request)
+        if response is not None:
+            return response
         assert request.url.path in ('/v1/chat/completions', '/v2/chat/completions')
         return httpx.Response(200, stream=stream,
                               headers={'content-type': 'text/event-stream'})

@@ -110,45 +110,55 @@ def assign(account_ids: list[str], group_id: int | None) -> None:
         raise
 
 
-def scope_token(account_ids: list[str], admin_key: str, path: str, *, now: int | None = None) -> str:
+def scope_token(account_ids: list[str] | None, admin_key: str, path: str, *,
+                now: int | None = None, routing: dict | None = None) -> str:
     payload = {'v': 1, 'at': int(time.time()) if now is None else now,
-               'path': path, 'accounts': sorted(set(account_ids))}
+               'path': path, 'accounts': sorted(set(account_ids)) if account_ids is not None else None}
+    if routing is not None:
+        payload['routing'] = routing
     encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(',', ':')).encode()).rstrip(b'=')
     signature = hmac.new(admin_key.encode(), b'wb-ca-scope-v1.' + encoded, hashlib.sha256).digest()
     return (encoded + b'.' + base64.urlsafe_b64encode(signature).rstrip(b'=')).decode()
 
 
-async def routing_headers(key: dict, upstream: dict, path: str) -> dict:
-    from . import codearts, platforms
+async def routing_headers(key: dict, upstream: dict, path: str, *, request: object = None,
+                          body: object = None, chat_payload: object = None) -> dict:
+    from . import codearts, codearts_routing, platforms
 
     group_id = key.get('ca_group_id')
-    if group_id is None:
-        return {}
     try:
-        require_group(group_id)
+        if group_id is not None:
+            require_group(group_id)
         base, admin = platforms.codearts_connection()
     except ValueError as exc:
         raise codearts.CodeArtsError(str(exc), 503) from exc
     if upstream.get('base_url', '').rstrip('/') != base:
-        raise codearts.CodeArtsError('CA 分组密钥必须使用已配置的 CA 管理上游', 503)
-    members = {row['account_id'] for row in db.query(
-        'SELECT account_id FROM codearts_account_groups WHERE group_id = ?', (group_id,))}
-    accounts = await codearts.accounts()
-    allowed = [a['id'] for a in accounts if a['id'] in members and a['enabled']
-               and a['credential_status'] == 'available']
-    if not allowed:
-        raise codearts.CodeArtsError('该 CA 分组没有可用账号，请检查分组内的账号与授权状态', 503)
-    if len(allowed) > 200:
-        raise codearts.CodeArtsError('单个 CA 分组最多支持 200 个可用账号，请拆分分组', 503)
+        raise codearts.CodeArtsError('CA 密钥必须使用已配置的 CA 管理上游', 503)
+    allowed = None
+    if group_id is not None:
+        members = {row['account_id'] for row in db.query(
+            'SELECT account_id FROM codearts_account_groups WHERE group_id = ?', (group_id,))}
+        accounts = await codearts.accounts()
+        allowed = [a['id'] for a in accounts if a['id'] in members and a['enabled']
+                   and a['credential_status'] == 'available']
+        if not allowed:
+            raise codearts.CodeArtsError('该 CA 分组没有可用账号，请检查分组内的账号与授权状态', 503)
+        if len(allowed) > 200:
+            raise codearts.CodeArtsError('单个 CA 分组最多支持 200 个可用账号，请拆分分组', 503)
+    routing = codearts_routing.routing_identity(key, upstream, admin, request=request,
+                                               body=body, chat_payload=chat_payload)
     headers = {'Authorization': 'Bearer ' + str(upstream.get('api_key') or ''),
-               SCOPE_HEADER: scope_token(allowed, admin, SCOPE_PATH)}
+               SCOPE_HEADER: scope_token(allowed, admin, SCOPE_PATH, routing=routing)}
     # Official builds ignore unknown headers. Prove the signed contract before sending inference.
     try:
         async with config.http_client(10, connect=3, proxy='', lane='codearts-scope') as client:
             response = await client.get(base + SCOPE_PATH, headers=headers)
+        capability = response.json()
         if (response.status_code != 200 or response.headers.get('x-wb-ca-scope') != 'v1'
-                or response.json().get('version') != 1):
+                or not isinstance(capability, dict) or type(capability.get('version')) is not int
+                or capability.get('version') != 1 or type(capability.get('balancing')) is not int
+                or capability.get('balancing') != 1):
             raise ValueError('scope unavailable')
     except Exception as exc:
-        raise codearts.CodeArtsError('CA 分组组件未就绪，请运行 deploy/codearts/install.py 完成安装', 503) from exc
-    return {SCOPE_HEADER: scope_token(allowed, admin, path)}
+        raise codearts.CodeArtsError('CA 分组与负载均衡组件未就绪，请运行 deploy/codearts/install.py 完成安装', 503) from exc
+    return {SCOPE_HEADER: scope_token(allowed, admin, path, routing=routing)}

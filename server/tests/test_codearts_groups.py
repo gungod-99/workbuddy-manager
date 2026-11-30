@@ -30,7 +30,7 @@ def transport(monkeypatch, rows, *, capability=True):
             assert inner['method'] == 'account.list'
             return httpx.Response(200, json={'result': {'ok': True, 'value': {'accounts': rows}}})
         if request.url.path == codearts_groups.SCOPE_PATH:
-            return httpx.Response(200, json={'version': 1}, headers={'x-wb-ca-scope': 'v1'}) if capability else httpx.Response(404)
+            return httpx.Response(200, json={'version': 1, 'balancing': 1}, headers={'x-wb-ca-scope': 'v1'}) if capability else httpx.Response(404)
         body = json.loads(request.content)
         result = {'id': 'chatcmpl-group', 'model': body['model'], 'choices': [
             {'index': 0, 'message': {'role': 'assistant', 'content': 'within group'}, 'finish_reason': 'stop'}],
@@ -41,7 +41,7 @@ def transport(monkeypatch, rows, *, capability=True):
             return httpx.Response(200, content=('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode(),
                                   headers={'content-type': 'text/event-stream'})
         return httpx.Response(200, json=result)
-    return install_transport(monkeypatch, reply)
+    return install_transport(monkeypatch, reply, capability=False)
 
 
 def decode_scope(token):
@@ -108,7 +108,8 @@ def test_key_group_clear_and_move_take_effect_without_reissuing(context, monkeyp
     assert c.patch(f"/api/keys/{ca['id']}", json={'ca_group_id': None}).status_code == 200
     sent.clear()
     assert invoke().status_code == 200
-    assert len(sent) == 1 and 'x-wb-ca-scope' not in sent[0].headers
+    assert [request.url.path for request in sent] == ['/v1/wb-account-scope', '/v1/chat/completions']
+    assert decode_scope(sent[-1].headers['x-wb-ca-scope'])['accounts'] is None
 
 
 @pytest.mark.parametrize('route', ['/v1/chat/completions', '/v2/chat/completions', '/v1/responses', '/v1/messages'])
@@ -148,7 +149,7 @@ def test_fail_closed_never_sends_inference(context, monkeypatch, failure):
             if request.url.path == '/api/jet-hub':
                 return httpx.Response(200, json={'result': {'ok': True, 'value': {'accounts': rows}}})
             return httpx.Response(200, json={'version': 1})  # the header is also mandatory
-        sent = install_transport(monkeypatch, reply)
+        sent = install_transport(monkeypatch, reply, capability=False)
     else:
         sent = transport(monkeypatch, rows, capability=failure != 'unpatched')
     response = c.post('/v1/chat/completions', json=request_body('codearts/a', '/v1/chat/completions'),

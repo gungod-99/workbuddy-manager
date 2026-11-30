@@ -56,10 +56,20 @@ def context(tmp_path, monkeypatch):
     codearts._pending.clear()
 
 
-def install_transport(monkeypatch, handler):
+def capability_response(request):
+    if request.method == 'GET' and request.url.path == '/v1/wb-account-scope':
+        return httpx.Response(200, json={'version': 1, 'balancing': 1},
+                              headers={'x-wb-ca-scope': 'v1'})
+    return None
+
+
+def install_transport(monkeypatch, handler, *, capability=True):
     sent = []
     def dispatch(request):
         sent.append(request)
+        response = capability_response(request) if capability else None
+        if response is not None:
+            return response
         return handler(request)
     monkeypatch.setattr(config, 'http_client', lambda *a, **kw:
                         httpx.AsyncClient(transport=httpx.MockTransport(dispatch), trust_env=False))
@@ -232,8 +242,9 @@ def test_ca_protocols_forward_to_ca_and_finish_with_usage(context, monkeypatch, 
     result = c.post(route, json=request_body('codearts/model-a', route, stream=stream),
                     headers={'Authorization': 'Bearer ' + ca['key']})
     assert result.status_code == 200, result.text
-    assert len(sent) == 1 and str(sent[0].url) == context['ca']['base_url'] + '/v1/chat/completions'
-    assert sent[0].headers['authorization'] == 'Bearer ca-upstream-sentinel'
+    assert [request.url.path for request in sent] == ['/v1/wb-account-scope', '/v1/chat/completions']
+    assert str(sent[-1].url) == context['ca']['base_url'] + '/v1/chat/completions'
+    assert sent[-1].headers['authorization'] == 'Bearer ca-upstream-sentinel'
     assert 'hello CA' in result.text
     if stream:
         if route == '/v1/responses':

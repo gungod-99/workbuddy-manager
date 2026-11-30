@@ -63,6 +63,7 @@ _SECRET_HEADERS = frozenset({
     'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'apikey',
     'x-goog-api-key', 'cookie', 'set-cookie', 'x-auth-token', 'x-access-token',
     'anthropic-api-key', 'openai-api-key', 'x-stainless-api-key',
+    'x-wb-ca-scope',
 })
 
 # 脱敏：正文里的令牌形态。顺序有意义 —— 先打码带前缀的完整形态，再收拾

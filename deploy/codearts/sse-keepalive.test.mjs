@@ -168,7 +168,27 @@ function fixture(parent) {
     };
 createServer(requestHandler);
 `);
-  writeFileSync(pool, 'class Pool { candidateAccounts(provider, modelId, excludeAccountIds) { return this.readAccounts().filter(() => true); } }\n');
+  writeFileSync(pool, `class Pool {
+    async getAvailableAccount(provider, modelId, excludeAccountIds,
+    rotationStartId) {
+        const candidates = this.candidateAccounts(provider, modelId, excludeAccountIds);
+        return this.resolveFirstCredential(provider, candidates);
+    }
+    candidateAccounts(provider, modelId, excludeAccountIds) { return this.readAccounts().filter(() => true); }
+}\n`);
+  writeFileSync(join(library, 'llm-adapter.js'), `class Adapter {
+    async *stream(options) {
+        let credential = await this.options.resolveCredential(options.model, options.sessionId);
+        const body = {
+            prompt_cache_key: this.sessionId,
+        };
+            headers.set('Chat-Id', this.chatId);
+            headers.set('Session-Id', this.sessionId);
+    }
+    async queryQueueStatus(credential, model, signal) {
+        const url = \x60\x24{QUEUE_STATUS_BASE}?model=\x24{encodeURIComponent(model)}&task_id=\x24{encodeURIComponent(this.sessionId)}\x60;
+    }
+}\n`);
   writeFileSync(proxy, `export async function proxy(request, response) {
         let upstream;
         try {
@@ -190,7 +210,7 @@ test('pinned patch is idempotent, upgrades scope-only installs and checks every 
     const cleanGateway = readFileSync(f.gateway, 'utf8');
     const cleanPool = readFileSync(f.pool, 'utf8');
     const cleanProxy = readFileSync(f.proxy, 'utf8');
-    assert.equal(patchLibrary(f.app).patched, 3);
+    assert.equal(patchLibrary(f.app).patched, 4);
     assert.equal(patchLibrary(f.app).patched, 0);
     assert.match(readFileSync(f.gateway, 'utf8'), /wbStartSseKeepalive\(response\)/);
     assert.match(readFileSync(f.proxy, 'utf8'), /wbLifecycle\.clientDisconnected\(\)/);
@@ -200,7 +220,7 @@ test('pinned patch is idempotent, upgrades scope-only installs and checks every 
     writeFileSync(f.pool, "import {scopeAllows as wbScopeAllows} from './wb-account-scope.mjs';\n" +
       cleanPool.replace('return this.readAccounts()', 'return this.readAccounts()\n            .filter(wbScopeAllows)'));
     writeFileSync(f.proxy, cleanProxy);
-    assert.equal(patchLibrary(f.app).patched, 2);
+    assert.equal(patchLibrary(f.app).patched, 3);
     assert.equal(patchLibrary(f.app).patched, 0);
     const before = readFileSync(f.gateway, 'utf8');
     writeFileSync(f.proxy, 'unsupported controller contract');

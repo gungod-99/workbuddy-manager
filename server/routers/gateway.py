@@ -846,10 +846,12 @@ def _upstream_headers(upstream: dict | None = None) -> dict:
     return headers
 
 
-async def _inference_headers(key: dict | None, upstream: dict, path: str) -> dict:
+async def _inference_headers(key: dict | None, upstream: dict, path: str, *, request: object = None,
+                             body: object = None, chat_payload: object = None) -> dict:
     headers = _upstream_headers(upstream)
     if platforms.key_platform(key) == 'ca':
-        headers.update(await codearts_groups.routing_headers(key, upstream, path))
+        headers.update(await codearts_groups.routing_headers(key, upstream, path, request=request,
+                                                            body=body, chat_payload=chat_payload))
     return headers
 
 
@@ -1446,7 +1448,8 @@ async def _chat(request: Request, upstream_path: str):
     # 转发头只构造一次：既给 httpx，也给抓包（「网关发了什么请求头」是双视角的
     # 一半，另一处再造一份就可能与真正发出去的不一致）。
     try:
-        up_headers = await _inference_headers(key, upstream, upstream_path)
+        up_headers = await _inference_headers(key, upstream, upstream_path, request=request,
+                                              body=body, chat_payload=body)
     except codearts.CodeArtsError as exc:
         _record(key, ip, requested_model or '', mapped or '', exc.status, 0, 0, 0, ua,
                 str(exc), False, account_expected=False)

@@ -1748,7 +1748,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     url = f'{upstream["base_url"]}/v1/chat/completions'
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     try:
-        up_headers = await gateway._inference_headers(key, upstream, '/v1/chat/completions')
+        up_headers = await gateway._inference_headers(key, upstream, '/v1/chat/completions',
+                                                      request=request, body=body, chat_payload=payload)
     except codearts.CodeArtsError as exc:
         gateway._record(key, ip, model, mapped or '', exc.status, 0, 0, 0, ua, str(exc), False,
                         account_expected=False)
