@@ -135,7 +135,7 @@ class GatewayPassthroughTest(unittest.TestCase):
         #     tool_calls 参数按 index 拼回完整调用供界面回放；它不改写、不转发，
         #     也不在请求路径上产生任何副作用（写入失败只丢一条证据）。
         allow = {'routers/anthropic.py', 'routers/responses.py', 'services/tencent.py',
-                 'services/tap.py'}
+                 'services/tap.py', 'services/inference_stream.py'}
         root = Path(__file__).resolve().parents[2] / 'server'
         hits = []
         for f in root.rglob('*.py'):

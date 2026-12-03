@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..services import modelcatalog, modelmap, platforms, proxyroutes, codearts, codearts_groups, wb_groups, tap as tap_svc
 from ..services.errtext import err_text
+from ..services import inference_stream
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -1590,11 +1591,12 @@ async def _chat(request: Request, upstream_path: str):
     # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
     # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
     raw_stream = tap_svc.RawStream()
+    observation = inference_stream.InferenceStream()
 
     async def generator():
-        usage: dict = {}
-        pending = ''
+        usage = observation.usage
         error_text: str | None = None
+        ca_stream = platforms.upstream_platform(upstream) == 'ca'
         # 首字延迟：只记一次，取「首个含正文的 delta」到达时刻。
         # 注意起点含建连 + 上游排队 + 模型开始思考，这正是「上游多久开始回话」。
         first_token_ms: int | None = None
@@ -1621,7 +1623,9 @@ async def _chat(request: Request, upstream_path: str):
                 # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
                 if await request.is_disconnected():
                     error_text = 'client disconnected'
+                    observation.aborted = True
                     break
+                saw_content = observation.feed(chunk)
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
@@ -1652,42 +1656,40 @@ async def _chat(request: Request, upstream_path: str):
                     # 「流未正常结束」处理，原因写进 request_logs.error。
                     error_text = ('upstream idle for %ds without content'
                                   % idle_limit)
+                    observation.aborted = True
                     break
-                if status_code >= 400:
-                    pending += piece
-                    # 有数据就留一份：早先要等到 4000 字节才取，而上游的错误体
-                    # 通常只有几百字节 → error_text 恒为空，**错误被静默丢弃**：
-                    # 客户端看得到（原样透传），管理端日志却什么都不记，用户来问
-                    # 「为什么失败」时查不到任何线索。与 anthropic 层同口径。
-                    if error_text is None and pending.strip():
-                        error_text = pending[:500]
-                    yield chunk
-                    continue
-                pending += piece
-                pending, saw_content = _scan_sse(pending, usage)
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except Exception as exc:
+            error_text = err_text(exc)
+            raise
         finally:
+            observation.finish()
+            error_text = error_text or observation.failure(empty_is_error=ca_stream)[0]
+            rec_status = observation.effective_status(status_code, error_text)
             await resp.aclose()
             await client.aclose()
             latency = int((time.time() - started) * 1000)
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
             _record(
-                key, ip, requested_model or '', mapped or '', status_code, pt, ct,
+                key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error_text, True, usage=usage,
                 first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=status_code,
+                path=upstream_path, protocol='chat', status=rec_status,
                 latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                 text=raw_stream.text(), usage=usage, error=error_text,
                 upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
             )
 
-    return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
+    chunks = generator()
+    if platforms.upstream_platform(upstream) == 'ca':
+        chunks = inference_stream.guard_empty_chat(chunks, observation)
+    return StreamingResponse(chunks, status_code=status_code, media_type=content_type)
 
 
 @router.post('/v1/chat/completions')

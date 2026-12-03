@@ -11,20 +11,27 @@ function write(path, content) {
 }
 
 function replaceOnce(source, before, after, label) {
-  if (source.includes(after)) {
-    if (source.split(after).length !== 2) throw new Error('Existing CA ' + label + ' patch is inconsistent');
+  // Compiled dependencies are normally LF, but source archives and local
+  // rebuilds can preserve CRLF. Match and write with the file's existing line
+  // ending instead of treating the same code as a changed contract.
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const targetBefore = before.replaceAll('\n', eol);
+  const targetAfter = after.replaceAll('\n', eol);
+  if (source.includes(targetAfter)) {
+    if (source.split(targetAfter).length !== 2) throw new Error('Existing CA ' + label + ' patch is inconsistent');
     return source;
   }
-  if (source.split(before).length !== 2) throw new Error('CA ' + label + ' contract changed');
-  return source.replace(before, after);
+  if (source.split(targetBefore).length !== 2) throw new Error('CA ' + label + ' contract changed');
+  return source.replace(targetBefore, targetAfter);
 }
 
 function importOnce(source, statement) {
-  if (source.includes(statement)) {
-    if (source.split(statement).length !== 2) throw new Error('Duplicate CA patch import');
+  const actual = statement.replaceAll('\n', source.includes('\r\n') ? '\r\n' : '\n');
+  if (source.includes(actual)) {
+    if (source.split(actual).length !== 2) throw new Error('Duplicate CA patch import');
     return source;
   }
-  return statement + source;
+  return actual + source;
 }
 
 export function patchLibrary(app) {
@@ -49,6 +56,49 @@ export function patchLibrary(app) {
         result = result.replace(pattern, '$1\n' + marker + '$2');
       }
       return importOnce(result, "import {startSseKeepalive as wbStartSseKeepalive} from '../wb-sse-keepalive.mjs';\n");
+    }},
+    {path: join(library, 'openai-gateway/messages.js'), transform(original) {
+      let result = replaceOnce(original,
+        "    if (provider === 'codearts' && model !== undefined) {\n"
+        + "        return isThinkingOffEffort(value) ? 'off' : 'on';\n"
+        + "    }",
+        "    if (provider === 'codearts' && model !== undefined && isThinkingOffEffort(value))\n"
+        + "        return 'off';\n"
+        + "    // Non-off CodeArts efforts continue through the declared-model ladder below.\n"
+        + "    // The adapter's internal off/on switch is a wire concern, not an OpenAI-level\n"
+        + "    // collapse of every supported model effort to on.",
+        'CodeArts reasoning ladder');
+      result = replaceOnce(result,
+        "        const content = text.length > 0 ? [{ type: 'text', text }] : [];",
+        "        const content = text.length > 0 ? [{ type: 'text', text }] : [];\n"
+        + "        if (provider === 'codearts' && (typeof value.reasoning_content === 'string'\n"
+        + "            || typeof value.reasoning === 'string')) {\n"
+        + "            const reasoning = typeof value.reasoning_content === 'string'\n"
+        + "                ? value.reasoning_content : value.reasoning;\n"
+        + "            if (reasoning.length > 0)\n"
+        + "                content.unshift({ type: 'reasoning', text: reasoning });\n"
+        + "        }",
+        'CodeArts assistant reasoning history');
+      result = replaceOnce(result,
+        "        if (provider === 'codearts' && (typeof value.reasoning_content === 'string'\n"
+        + "            || typeof value.reasoning === 'string')) {\n"
+        + "            const reasoning = typeof value.reasoning_content === 'string'\n"
+        + "                ? value.reasoning_content : value.reasoning;\n"
+        + "            if (reasoning.length > 0)\n"
+        + "                content.unshift({ type: 'reasoning', text: reasoning });\n"
+        + "        }",
+        "        if (provider === 'codearts' && (typeof value.reasoning_content === 'string'\n"
+        + "            || typeof value.reasoning === 'string')) {\n"
+        + "            const reasoning = typeof value.reasoning_content === 'string'\n"
+        + "                ? value.reasoning_content : value.reasoning;\n"
+        + "            if (reasoning.length > 0)\n"
+        + "                content.unshift({ type: 'reasoning', text: reasoning });\n"
+        + "        }\n"
+        + "        if (provider === 'codearts' && content.length === 0\n"
+        + "            && value.tool_calls === undefined)\n"
+        + "            return undefined;",
+        'CodeArts empty assistant history');
+      return result;
     }},
     {path: join(library, 'account-pool.js'), transform(original) {
       let result = original;
@@ -110,7 +160,7 @@ export function patchLibrary(app) {
   }
   for (const [path, content] of helpers) write(path, content);
   for (const target of staged) if (target.result !== target.original) write(target.path, target.result);
-  return {version: 3, patched: staged.filter((target) => target.result !== target.original).length, library};
+  return {version: 4, patched: staged.filter((target) => target.result !== target.original).length, library};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

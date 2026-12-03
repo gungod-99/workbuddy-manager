@@ -34,6 +34,7 @@ Harness 的 `openai-responses` 协议、部分 OpenAI 官方 SDK 用法）只发
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import re
 import logging
@@ -46,6 +47,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .. import config, keysvc, upstreamsvc
 from ..services import codearts, platforms, wb_groups
 from ..services.errtext import err_text
+from ..services import inference_stream
 from ..services import tap as tap_svc
 from . import gateway
 
@@ -1896,6 +1898,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
     async def gen():
         pending = ''
+        observation = inference_stream.InferenceStream()
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        ca_stream = platforms.upstream_platform(upstream) == 'ca'
         translator = _StreamTranslator(
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
             defer_finish=True)
@@ -1918,7 +1923,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if await request.is_disconnected():
                     error_text = 'client disconnected'
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
+                observation.feed(chunk)
+                piece = decoder.decode(chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 不存在互相覆盖（一个记首次到达，一个记最近活跃）。
@@ -1964,8 +1970,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
                     err_obj = obj.get('error')
                     if isinstance(err_obj, dict) and not obj.get('choices'):
+                        observation.finish()
                         msg = err_obj.get('message')
-                        error_text = str(msg if msg else err_obj)[:500]
+                        error_text = observation.error_text or str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
                         # response.failed 的 error.message 发给客户端，那里只有
                         # 一个 message 字段位，丢掉它就等于建议消失。
@@ -1984,6 +1991,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if error_text:
                     break
 
+            observation.finish()
+            error_text = observation.error_text or error_text or observation.failure(empty_is_error=ca_stream)[0]
             if error_text:
                 # 收尾事件已发出就不能再报错了（客户端已按成功处理），所以
                 # 先发终止事件之外的失败事件、**不**走 finish()
@@ -1996,7 +2005,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'status': 'failed',
                         'model': model,
                         'output': translator.items,
-                        'error': {'code': 'upstream_error', 'message': error_text},
+                        'error': {'code': observation.failure(empty_is_error=ca_stream)[1]
+                                  or 'upstream_error', 'message': error_text},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))
@@ -2005,7 +2015,13 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except Exception as exc:
+            error_text = err_text(exc)
+            raise
         finally:
+            observation.finish()
+            error_text = observation.error_text or error_text or observation.failure(empty_is_error=ca_stream)[0]
+            rec_status = observation.effective_status(200, error_text)
             await resp.aclose()
             await client.aclose()
             latency = int((time.time() - started) * 1000)
@@ -2017,7 +2033,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
             usage = translator.usage if isinstance(translator.usage, dict) else {}
             gateway._record(
-                key, ip, model, mapped or '', 200,
+                key, ip, model, mapped or '', rec_status,
                 _as_int(usage.get('prompt_tokens')),
                 _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
@@ -2026,7 +2042,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=200,
+                path='/v1/responses', protocol='responses', status=rec_status,
                 latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                 text=raw_stream.text(), usage=usage, error=error_text,
                 upstream_body=payload, upstream_headers=up_headers,

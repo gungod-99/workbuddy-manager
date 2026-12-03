@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import time
@@ -38,6 +39,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..services import codearts, platforms, wb_groups
 from ..services.errtext import err_text
+from ..services import inference_stream
 from ..routers.security import get_config as get_security_config
 from ..services import tap as tap_svc
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
@@ -1144,6 +1146,9 @@ async def messages(request: Request):
     async def gen():
         usage: dict = {}
         pending = ''
+        observation = inference_stream.InferenceStream()
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        ca_stream = platforms.upstream_platform(upstream) == 'ca'
         translator = _StreamTranslator(model, thinking=want_thinking)
         error_text: str | None = None
         first_token_ms: int | None = None
@@ -1166,7 +1171,8 @@ async def messages(request: Request):
                     error_text = 'client disconnected'
                     abort = True
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
+                observation.feed(chunk)
+                piece = decoder.decode(chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 一个记首次到达、一个记最近活跃，互不覆盖。
@@ -1231,8 +1237,9 @@ async def messages(request: Request):
                     # 回答——必须显式转成 Anthropic 的 error 事件并中止。
                     err_obj = obj.get('error')
                     if isinstance(err_obj, dict) and not obj.get('choices'):
+                        observation.finish()
                         msg = err_obj.get('message')
-                        error_text = str(msg if msg else err_obj)[:500]
+                        error_text = observation.error_text or str(msg if msg else err_obj)[:500]
                         # 上游在 error 帧里可能带 gateway_hint（并列的可执行建议，
                         # 上游 StreamHint 变体的产物）。拼在 message 后面一起发给
                         # 客户端——SSE 的 error 事件只有 message 一个字段位，
@@ -1247,6 +1254,25 @@ async def messages(request: Request):
                     if isinstance(frame_usage, dict):
                         usage.update(frame_usage)
 
+                    # CA can end with finish_reason=stop and no model output.
+                    # Let the translator consume that frame first and it emits
+                    # message_stop; Anthropic SDKs ignore any later error event.
+                    # Surface the failure first and let finalization close it.
+                    choices = obj.get('choices')
+                    terminal_empty = (
+                        ca_stream
+                        and isinstance(choices, list)
+                        and any(isinstance(choice, dict) and choice.get('finish_reason')
+                                for choice in choices)
+                        and not observation.has_output
+                        and not observation.error_text
+                        and not observation.inspection_limited
+                    )
+                    if terminal_empty:
+                        observation.finish()
+                        error_text = observation.failure(empty_is_error=True)[0]
+                        break
+
                     for event in translator.feed(obj):
                         client_stream.feed(event.decode('utf-8', 'ignore'))
                         yield event
@@ -1254,6 +1280,8 @@ async def messages(request: Request):
                     if translator.saw_content and first_token_ms is None:
                         first_token_ms = int((time.time() - started) * 1000)
 
+                if error_text:
+                    break
                 if abort:
                     break
 
@@ -1269,6 +1297,8 @@ async def messages(request: Request):
             #     此时客户端拿到的 stop_reason 是 end_turn，即一个「完整但空/
             #     残缺」的回答：不重试、不报错，排障时毫无线索；截断点若落在
             #     input_json_delta 中间，还会拿半截 JSON 去执行工具调用。
+            observation.finish()
+            error_text = observation.error_text or error_text or observation.failure(empty_is_error=ca_stream)[0]
             if error_text:
                 err_event = _event('error', {
                     'type': 'error',
@@ -1282,12 +1312,18 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
+        except Exception as exc:
+            error_text = err_text(exc)
+            raise
         finally:
+            observation.finish()
+            error_text = observation.error_text or error_text or observation.failure(empty_is_error=ca_stream)[0]
+            rec_status = observation.effective_status(status_code, error_text)
             await resp.aclose()
             await client.aclose()
             latency = int((time.time() - started) * 1000)
             gateway._record(
-                key, ip, model, mapped or '', status_code,
+                key, ip, model, mapped or '', rec_status,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
@@ -1295,7 +1331,7 @@ async def messages(request: Request):
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/messages', protocol='anthropic', status=status_code,
+                path='/v1/messages', protocol='anthropic', status=rec_status,
                 latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                 text=raw_stream.text(), usage=usage, error=error_text,
                 upstream_body=payload, upstream_headers=up_headers,

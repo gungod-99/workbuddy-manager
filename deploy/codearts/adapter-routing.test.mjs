@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {cpSync, mkdtempSync, rmSync} from 'node:fs';
+import {cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -62,6 +62,94 @@ async function collect(adapter, options) {
   return chunks;
 }
 
+test('actual patched CA messages preserve model efforts and real assistant reasoning history', {
+  skip: !testApp && 'set WB_CA_TEST_APP to a complete installed codearts2api v0.1.12 app',
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'wb-ca-messages-'));
+  const app = join(directory, 'app');
+  try {
+    cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
+    const messagesPath = join(app, 'node_modules/dsh-providers-hub/lib/openai-gateway/messages.js');
+    writeFileSync(messagesPath, readFileSync(messagesPath, 'utf8').replaceAll(/\r?\n/g, '\r\n'));
+    const patched = patchLibrary(app);
+    assert.equal(patched.version, 4);
+    assert.equal(patchLibrary(app).patched, 0,
+      'CRLF patch must be idempotent');
+    const messages = await import(pathToFileURL(
+      messagesPath).href);
+    const {codeartsEffortsFor, codeartsThinkingFields} = await import(pathToFileURL(
+      join(patched.library, 'llm-adapter.js')).href);
+    const {serializeMessages} = await import(pathToFileURL(
+      join(patched.library, 'openai-compat.js')).href);
+
+    const modelInfo = (efforts) => ({reasoning: {efforts: efforts.map((id) => ({id}))}});
+    const deepseek = modelInfo(['off', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'on']);
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+      assert.equal(messages.normalizeReasoningEffort(effort, deepseek, 'codearts',
+        'deepseek-v4.1-flash-1017'), effort,
+      'an explicit CodeArts tier must reach the adapter without collapsing to on');
+    }
+    for (const effort of ['none', 'off']) {
+      assert.equal(messages.normalizeReasoningEffort(effort, deepseek, 'codearts',
+        'deepseek-v4.1-flash-1017'), 'off');
+    }
+    assert.equal(messages.normalizeReasoningEffort('max',
+      modelInfo(['off', 'low', 'high', 'max', 'on']), 'codearts', 'glm-5.3'), 'max');
+    assert.throws(() => messages.normalizeReasoningEffort('banana', deepseek, 'codearts',
+      'deepseek-v4.1-flash-1017'), /not supported/);
+
+    const normalized = (effort, model) => messages.normalizeReasoningEffort(
+      effort, {reasoning: {efforts: codeartsEffortsFor(model)}}, 'codearts', model);
+    assert.deepEqual(codeartsThinkingFields('deepseek-v4.1-flash-1017',
+      normalized('max', 'deepseek-v4.1-flash-1017')),
+    {reasoning_effort: 'max'});
+    for (const effort of ['low', 'high', 'max']) {
+      assert.deepEqual(codeartsThinkingFields('glm-5.3',
+        normalized(effort, 'glm-5.3')), {reasoning_effort: effort});
+    }
+    assert.deepEqual(codeartsThinkingFields('deepseek-v4.1-flash-1017',
+      normalized('none', 'deepseek-v4.1-flash-1017')),
+    {enable_thinking: false});
+    assert.deepEqual(codeartsThinkingFields('glm-5.3',
+      normalized('none', 'glm-5.3')), {reasoning_effort: 'low'},
+    'models that cannot shut down must fall to their real weakest tier');
+    assert.deepEqual(codeartsThinkingFields('GLM-5.2',
+      normalized('none', 'GLM-5.2')), {reasoning_effort: 'none'});
+
+    const signal = new AbortController().signal;
+    const make = (content, fields = {}) => messages.toGenerateOptions({
+      model: 'codearts/reasoning-fixture',
+      messages: [{role: 'assistant', content, ...fields}, {role: 'user', content: 'continue'}],
+    }, signal, 'max', 16);
+    const reasoning = await make('', {reasoning_content: 'real prior thought'});
+    assert.deepEqual(reasoning.messages[0].content, [
+      {type: 'reasoning', text: 'real prior thought'},
+    ]);
+    assert.equal(serializeMessages(reasoning.messages)[0].reasoning_content,
+      'real prior thought');
+    const fallback = await make('', {reasoning: 'fallback thought'});
+    assert.deepEqual(fallback.messages[0].content, [
+      {type: 'reasoning', text: 'fallback thought'},
+    ]);
+    const combined = await make('visible answer', {
+      reasoning_content: 'real prior thought',
+      reasoning: 'stale duplicate',
+      tool_calls: [{id: 'call_1', type: 'function',
+        function: {name: 'lookup', arguments: '{}'}}],
+    });
+    assert.deepEqual(combined.messages[0].content, [
+      {type: 'reasoning', text: 'real prior thought'},
+      {type: 'text', text: 'visible answer'},
+      {type: 'tool-call', id: 'call_1', name: 'lookup', arguments: '{}'},
+    ]);
+    const empty = await make('', {reasoning_content: '', reasoning: '   '});
+    assert.equal(empty.messages.some((message) => message.role === 'assistant'), false,
+      'empty assistant history must not become an upstream opening message');
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('actual patched CA adapter isolates concurrent tasks and preserves conversation account affinity', {
   skip: !testApp && 'set WB_CA_TEST_APP to a complete installed codearts2api v0.1.12 app',
   timeout: 30_000,
@@ -72,7 +160,7 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     // A private copy prevents tests from modifying an installed application.
     cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 3);
+    assert.equal(patched.version, 4);
     assert.equal(patchLibrary(app).patched, 0, 'the runtime patch must remain idempotent');
     const load = (name) => import(pathToFileURL(join(patched.library, name)).href);
     const [{CodeArtsAdapter}, {AccountPool}, {withRouting, routingSnapshot}] = await Promise.all([

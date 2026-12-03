@@ -168,6 +168,19 @@ function fixture(parent) {
     };
 createServer(requestHandler);
 `);
+  writeFileSync(join(library, 'openai-gateway/messages.js'), `export function normalizeReasoningEffort(requested, modelInfo, provider, model, onNotice) {
+    const value = String(requested);
+    if (provider === 'codearts' && model !== undefined) {
+        return isThinkingOffEffort(value) ? 'off' : 'on';
+    }
+}
+async function convertMessage(raw, provider, model) {
+    const value = raw;
+    if (value.role === 'assistant') {
+        const content = text.length > 0 ? [{ type: 'text', text }] : [];
+    }
+}
+`);
   writeFileSync(pool, `class Pool {
     async getAvailableAccount(provider, modelId, excludeAccountIds,
     rotationStartId) {
@@ -210,10 +223,12 @@ test('pinned patch is idempotent, upgrades scope-only installs and checks every 
     const cleanGateway = readFileSync(f.gateway, 'utf8');
     const cleanPool = readFileSync(f.pool, 'utf8');
     const cleanProxy = readFileSync(f.proxy, 'utf8');
-    assert.equal(patchLibrary(f.app).patched, 4);
+    assert.equal(patchLibrary(f.app).patched, 5);
     assert.equal(patchLibrary(f.app).patched, 0);
     assert.match(readFileSync(f.gateway, 'utf8'), /wbStartSseKeepalive\(response\)/);
     assert.match(readFileSync(f.proxy, 'utf8'), /wbLifecycle\.clientDisconnected\(\)/);
+    assert.match(readFileSync(join(f.library, 'openai-gateway/messages.js'), 'utf8'),
+      /Non-off CodeArts efforts continue through the declared-model ladder/);
     assert.equal(readFileSync(f.gateway + '.wb-original', 'utf8'), cleanGateway);
     writeFileSync(f.gateway, "import {scopeHandler as wbScopeHandler} from '../wb-account-scope.mjs';\n" +
       cleanGateway.replace('createServer(requestHandler)', 'createServer(wbScopeHandler(requestHandler))'));

@@ -199,7 +199,8 @@ def restore_on_failure(destination: Path, connection: Path, unit: Path):
     if not library.is_relative_to((destination / 'app').resolve()):
         raise ValueError('CA dependency escaped its application directory')
     gateway = destination / 'app/dist-server/modules/gateway'
-    paths = [library / 'account-pool.js', library / 'openai-gateway/server.js', library / 'llm-adapter.js',
+    paths = [library / 'account-pool.js', library / 'openai-gateway/server.js',
+             library / 'openai-gateway/messages.js', library / 'llm-adapter.js',
              library / 'wb-account-scope.mjs', library / 'wb-sse-keepalive.mjs',
              gateway / 'gateway.controller.js', gateway / 'wb-proxy-lifecycle.mjs', connection, unit]
     saved = {}
