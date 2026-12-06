@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {setTimeout} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {test} from 'node:test';
-import {scopeAllows, scopeHandler, verifyScope, withScope} from './account-scope.mjs';
+import {deferRoutingAccount, pickRoutingAccount, scopeAllows, scopeHandler,
+  startRouting, verifyScope, withRouting, withScope} from './account-scope.mjs';
 import {hubRevision, patchLibrary} from './patch.mjs';
 
 const admin = 'test-admin-only', gateway = 'test-gateway-only';
@@ -38,6 +39,28 @@ test('concurrent asynchronous scopes remain isolated and empty scope never means
   results.forEach((result, i) => assert.deepEqual(result, [rows[i % 2].id]));
   assert.deepEqual(withScope([], () => rows.filter(scopeAllows)), []);
   assert.equal(rows.filter(scopeAllows).length, 2);
+});
+
+test('authentication cooldown moves a conversation to another account and expires', async () => {
+  const rows = [entry('a'), entry('b')];
+  const pool = {
+    candidateAccounts: () => rows,
+    resolveFirstCredential: async (_provider, candidates) => ({entry: candidates[0], credential: {}}),
+    ctx: {logger: {info() {}}},
+  };
+  const namespace = 'a'.repeat(64);
+  const run = (session) => withRouting({
+    accounts: null,
+    routing: {v: 1, namespace, session},
+  }, () => {
+    startRouting('model');
+    return pickRoutingAccount(pool, 'codearts', 'model');
+  });
+  assert.equal((await run('session-a')).entry.id, 'codearts-a');
+  deferRoutingAccount(pool, 'codearts-a', 40);
+  assert.equal((await run('session-b')).entry.id, 'codearts-b');
+  await setTimeout(50);
+  assert.equal((await run('session-c')).entry.id, 'codearts-a');
 });
 
 test('HTTP contract requires gateway authorization and a valid signature before filtering', async () => {

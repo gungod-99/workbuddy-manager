@@ -8,6 +8,7 @@ const scopes = new AsyncLocalStorage();
 const capabilityPath = '/v1/wb-account-scope';
 const pools = new WeakMap();
 export const routingTtlMs = 30 * 60 * 1000;
+export const authCooldownTtlMs = 60 * 1000;
 const maxBindings = 10_000;
 const maxCursors = 1_000;
 
@@ -120,7 +121,7 @@ export function startRouting(modelId) {
 function poolState(pool) {
   let state = pools.get(pool);
   if (!state) {
-    state = {bindings: new Map(), cursors: new Map(), inflight: new Map()};
+    state = {bindings: new Map(), cursors: new Map(), inflight: new Map(), cooldowns: new Map()};
     pools.set(pool, state);
   }
   return state;
@@ -128,6 +129,7 @@ function poolState(pool) {
 
 function prune(state, now) {
   for (const [key, binding] of state.bindings) if (binding.until <= now) state.bindings.delete(key);
+  for (const [id, until] of state.cooldowns) if (until <= now) state.cooldowns.delete(id);
   while (state.bindings.size > maxBindings) state.bindings.delete(state.bindings.keys().next().value);
   while (state.cursors.size > maxCursors) state.cursors.delete(state.cursors.keys().next().value);
 }
@@ -142,7 +144,17 @@ function bind(state, key, id, now) {
 export function routingSnapshot(pool) {
   const state = poolState(pool);
   prune(state, Date.now());
-  return {bindings: state.bindings.size, inflight: Object.fromEntries(state.inflight), cursors: state.cursors.size};
+  return {bindings: state.bindings.size, inflight: Object.fromEntries(state.inflight),
+    cursors: state.cursors.size, cooldowns: Object.fromEntries(state.cooldowns)};
+}
+
+export function deferRoutingAccount(pool, accountId, ttlMs = authCooldownTtlMs) {
+  if (typeof accountId !== 'string' || accountId.length === 0) return;
+  const state = poolState(pool);
+  const now = Date.now();
+  prune(state, now);
+  state.cooldowns.set(accountId,
+    now + Math.max(1, Number.isFinite(ttlMs) ? ttlMs : authCooldownTtlMs));
 }
 
 // This returns undefined outside a signed inference request, preserving the
@@ -164,7 +176,9 @@ async function choose(pool, scope, modelId, excludeIds) {
   const excluded = new Set(excludeIds || []);
   for (;;) {
     if (scope.done) return null;
-    const candidates = pool.candidateAccounts('codearts', modelId, excluded).filter(scopeAllows);
+    const allowed = pool.candidateAccounts('codearts', modelId, excluded).filter(scopeAllows);
+    const healthy = allowed.filter((candidate) => !state.cooldowns.has(candidate.id));
+    const candidates = healthy.length > 0 ? healthy : allowed;
     if (!candidates.length) {
       if (bindingKey) state.bindings.delete(bindingKey);
       return null;

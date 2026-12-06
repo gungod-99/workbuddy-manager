@@ -192,6 +192,16 @@ async function convertMessage(raw, provider, model) {
   writeFileSync(join(library, 'llm-adapter.js'), `class Adapter {
     async *stream(options) {
         let credential = await this.options.resolveCredential(options.model, options.sessionId);
+        let authRefreshed = false;
+                if (isAuthError(response.status, errorText) && !authRefreshed) {
+                    authRefreshed = true;
+                    await this.options.refresh();
+                    credential = await this.options.resolveCredential(options.model, options.sessionId);
+                    if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
+                        throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL');
+                    }
+                    continue;
+                }
         const body = {
             prompt_cache_key: this.sessionId,
         };

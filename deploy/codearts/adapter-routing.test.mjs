@@ -72,7 +72,7 @@ test('actual patched CA messages preserve model efforts and real assistant reaso
     const messagesPath = join(app, 'node_modules/dsh-providers-hub/lib/openai-gateway/messages.js');
     writeFileSync(messagesPath, readFileSync(messagesPath, 'utf8').replaceAll(/\r?\n/g, '\r\n'));
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 4);
+    assert.equal(patched.version, 5);
     assert.equal(patchLibrary(app).patched, 0,
       'CRLF patch must be idempotent');
     const messages = await import(pathToFileURL(
@@ -160,7 +160,7 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     // A private copy prevents tests from modifying an installed application.
     cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 4);
+    assert.equal(patched.version, 5);
     assert.equal(patchLibrary(app).patched, 0, 'the runtime patch must remain idempotent');
     const load = (name) => import(pathToFileURL(join(patched.library, name)).href);
     const [{CodeArtsAdapter}, {AccountPool}, {withRouting, routingSnapshot}] = await Promise.all([
@@ -192,13 +192,15 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     const posts = [], queueQueries = [];
     const bothEntered = deferred(), concurrentGate = deferred();
     let mode = 'parallel';
+    let refreshCount = 0;
+    let authFailures = 0;
     let quotaRemaining = 0;
     const adapter = new CodeArtsAdapter({
       accountPool: pool,
       // The pinned app's CA resolver intentionally passes an empty model ID;
       // startRouting must supply the actual inference model to pool filtering.
       resolveCredential: async () => (await pool.getAvailableAccount('codearts', ''))?.credential,
-      refresh: async () => { throw new Error('fixture credentials must never be refreshed'); },
+      refresh: async () => { refreshCount += 1; },
       fetchImpl: async (url, init) => {
         const headers = new Headers(init.headers);
         if (init.method === 'GET') {
@@ -221,6 +223,9 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
           return new Response('data: {"error_code":"InferHub.4291.200","error_msg":"insufficient quota"}\n\n', {
             status: 200, headers: {'Content-Type': 'text/event-stream'},
           });
+        }
+        if (mode === 'auth' && post.account === 'codearts-a' && authFailures++ < 2) {
+          return Response.json({error_code: 'APIG.0602', error_msg: 'Invalid token'}, {status: 401});
         }
         return success();
       },
@@ -302,6 +307,24 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     await run('conversation-c');
     assert.equal(posts.at(-1).account, 'codearts-b', 'an empty-model initial resolver must still reject an account limited for the inference model');
     assert.equal(active(), 0, 'quota rotation must release the old and final reservations');
+
+    delete rows.find((row) => row.id === 'codearts-a').modelRateLimits;
+    mode = 'auth';
+    authFailures = 0;
+    refreshCount = 0;
+    const beforeAuth = posts.length;
+    await run('conversation-auth');
+    assert.deepEqual(posts.slice(beforeAuth).map((post) => post.account),
+      ['codearts-a', 'codearts-a', 'codearts-b'],
+    'a second 401 after refresh must rotate to another account');
+    assert.equal(refreshCount, 1);
+    assert.equal(posts.at(-1).headers.get('Session-Id'),
+      posts.at(-2).headers.get('Session-Id'));
+    mode = 'success';
+    await run('conversation-auth');
+    assert.equal(posts.at(-1).account, 'codearts-b',
+      'the conversation must remain bound to the account that recovered it');
+    assert.equal(active(), 0);
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }

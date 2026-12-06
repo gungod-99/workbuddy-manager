@@ -128,7 +128,46 @@ export function patchLibrary(app) {
       result = replaceOnce(result,
         '    async queryQueueStatus(credential, model, signal) {\n        const url = `${QUEUE_STATUS_BASE}?model=${encodeURIComponent(model)}&task_id=${encodeURIComponent(this.sessionId)}`;',
         '    async queryQueueStatus(credential, model, signal) {\n        const wbIds = wbRoutingIds(this.chatId, this.sessionId);\n        const url = `${QUEUE_STATUS_BASE}?model=${encodeURIComponent(model)}&task_id=${encodeURIComponent(wbIds.sessionId)}`;', 'adapter queue identity');
-      return importOnce(result, "import {routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n");
+      result = replaceOnce(result,
+        '                if (isAuthError(response.status, errorText) && !authRefreshed) {\n'
+        + '                    authRefreshed = true;\n'
+        + '                    await this.options.refresh();\n'
+        + '                    credential = await this.options.resolveCredential(options.model, options.sessionId);\n'
+        + '                    if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {\n'
+        + "                        throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL');\n"
+        + '                    }\n'
+        + '                    continue;\n'
+        + '                }\n',
+        '                if (isAuthError(response.status, errorText) && !authRefreshed) {\n'
+        + '                    authRefreshed = true;\n'
+        + '                    await this.options.refresh();\n'
+        + '                    credential = await this.options.resolveCredential(options.model, options.sessionId);\n'
+        + '                    if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {\n'
+        + "                        throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL');\n"
+        + '                    }\n'
+        + '                    continue;\n'
+        + '                }\n'
+        + '                if (isAuthError(response.status, errorText) && authRefreshed) {\n'
+        + '                    if (this.options.accountPool && currentAccountId)\n'
+        + '                        wbDeferRoutingAccount(this.options.accountPool, currentAccountId);\n'
+        + '                    if (this.options.accountPool) {\n'
+        + '                        const next = await this.options.accountPool.getAvailableAccount('
+        + "'codearts', options.model, rateLimitTried);\n"
+        + '                        if (next && !rateLimitTried.has(next.entry.id)) {\n'
+        + '                            rateLimitTried.add(next.entry.id);\n'
+        + '                            credential = next.credential;\n'
+        + '                            currentAccountId = next.entry.id;\n'
+        + '                            authRefreshed = false;\n'
+        + '                            continue;\n'
+        + '                        }\n'
+        + '                    }\n'
+        + "                    throw new LlmError('codearts: all available accounts failed authentication after credential refresh', 'AUTH', { status: response.status });\n"
+        + '                }\n',
+        'adapter auth account rotation');
+      const oldImport = "import {routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
+      const newImport = "import {deferRoutingAccount as wbDeferRoutingAccount, routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
+      if (result.includes(oldImport)) result = replaceOnce(result, oldImport, newImport, 'adapter routing import');
+      return importOnce(result, newImport);
     }},
     {path: join(app, 'dist-server/modules/gateway/gateway.controller.js'), transform(original) {
       let result = replaceOnce(original, '        let upstream;\n        try {',
@@ -160,7 +199,7 @@ export function patchLibrary(app) {
   }
   for (const [path, content] of helpers) write(path, content);
   for (const target of staged) if (target.result !== target.original) write(target.path, target.result);
-  return {version: 4, patched: staged.filter((target) => target.result !== target.original).length, library};
+  return {version: 5, patched: staged.filter((target) => target.result !== target.original).length, library};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
