@@ -45,7 +45,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import codearts, platforms, wb_groups
+from ..services import codearts, codearts_payload, platforms, wb_groups
 from ..services.errtext import err_text
 from ..services import inference_stream
 from ..services import tap as tap_svc
@@ -1739,6 +1739,57 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         if isinstance(payload['stream_options'], dict):
             payload['stream_options'].setdefault('include_usage', True)
 
+    compacted = None
+    # CodeArts rejects oversized JSON with a generic 400.  Run the same
+    # historical-image compaction as the Chat Completions path after protocol
+    # conversion, because `payload` is the exact body that would reach the
+    # upstream.  The latest user turn remains intact by design.
+    if platforms.key_platform(key) == 'ca':
+        compacted = codearts_payload.compact_codearts_request(
+            payload, gateway.CA_REQUEST_BODY_MAX_BYTES,
+        )
+        if compacted.removed_images:
+            logger.warning(
+                '[responses] CA request compacted %d historical image(s): '
+                '%d -> %d bytes',
+                compacted.removed_images, compacted.before_bytes,
+                compacted.after_bytes,
+            )
+        if compacted.too_large:
+            removed = (
+                f'已省略 {compacted.removed_images} 张较早历史图片，'
+                if compacted.removed_images else ''
+            )
+            message = (
+                f'CodeArts 上游请求体压缩后为 '
+                f'{compacted.after_bytes / (1024 * 1024):.1f} MiB，超过安全上限 '
+                f'{gateway.CA_REQUEST_BODY_MAX_BYTES / (1024 * 1024):.1f} MiB。'
+                f'{removed}当前附件或文本仍无法压到上限内，'
+                '请缩小当前附件或新开会话。'
+            )
+            client_error = {
+                'error': {
+                    'message': message,
+                    'type': 'invalid_request_error',
+                    'code': 'request_too_large',
+                },
+            }
+            gateway._record(
+                key, ip, model, mapped or '', 413, 0, 0, 0, ua, message, False,
+                effort=effort, account_expected=False,
+            )
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key,
+                ua=ua, path=request.url.path, protocol='responses', status=413,
+                latency_ms=0, stream=False, error=message,
+                upstream_body=payload, upstream_headers={},
+                trace_id=uuid.uuid4().hex if tap_svc.enabled() else None,
+                client_response=client_error,
+            )
+            return _failed(
+                message, 413, 'invalid_request_error', 'request_too_large',
+            )
+
     resp_id = 'resp_' + uuid.uuid4().hex[:24]
     # 上游按密钥解析（多上游 / 分组隔离）；绑定缺失或停用时明确报错，不回落。
     try:
@@ -1776,10 +1827,22 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            client_error = (
+                gateway._codearts_invalid_request_body(
+                    data, resp.text if resp.status_code >= 400 else '',
+                    compacted.after_bytes if compacted else 0,
+                    compacted.removed_images if compacted else 0,
+                )
+                if platforms.key_platform(key) == 'ca' and resp.status_code >= 400
+                else None
+            )
+            rec_status = (
+                client_error[0] if client_error is not None else resp.status_code
+            )
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', rec_status,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
                 usage=usage, effort=effort,
@@ -1796,12 +1859,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses',
-                status=resp.status_code, latency_ms=latency, stream=False,
+                status=rec_status, latency_ms=latency, stream=False,
                 payload=data, usage=usage,
                 error=None if resp.status_code < 400 else str(data)[:500],
                 upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_doc,
+                trace_id=trace_id,
+                client_response=client_error[1] if client_error is not None else client_doc,
             )
+            if client_error is not None:
+                return JSONResponse(client_error[1], status_code=client_error[0])
             if resp.status_code >= 400:
                 return _failed(_upstream_error_text(data, resp), resp.status_code,
                                hint=gateway._error_hint(data))
@@ -1877,16 +1943,30 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         except ValueError:
             pass
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
+        client_error = (
+            gateway._codearts_invalid_request_body(
+                parsed, raw.decode('utf-8', errors='replace'),
+                compacted.after_bytes if compacted else 0,
+                compacted.removed_images if compacted else 0,
+            )
+            if platforms.key_platform(key) == 'ca' else None
+        )
+        rec_status = (
+            client_error[0] if client_error is not None else resp.status_code
+        )
+        gateway._record(key, ip, model, mapped or '', rec_status, 0, 0, latency,
                         ua, text, True)
         # Diagnostic capture must also include failures before the SSE stream starts.
         tap_svc.capture(
             body=client_body, headers=request.headers.items(), key=key, ua=ua,
-            path=request.url.path, protocol='responses', status=resp.status_code,
+            path=request.url.path, protocol='responses', status=rec_status,
             latency_ms=latency, stream=True,
             text=raw.decode('utf-8', errors='replace'), error=text,
             upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+            client_response=client_error[1] if client_error is not None else None,
         )
+        if client_error is not None:
+            return JSONResponse(client_error[1], status_code=client_error[0])
         return _failed(_upstream_error_text(parsed, None, fallback=text),
                        resp.status_code, hint=gateway._error_hint(parsed))
 

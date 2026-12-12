@@ -37,7 +37,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import codearts, platforms, wb_groups
+from ..services import codearts, codearts_payload, platforms, wb_groups
 from ..services.errtext import err_text
 from ..services import inference_stream
 from ..routers.security import get_config as get_security_config
@@ -1027,6 +1027,53 @@ async def messages(request: Request):
         if isinstance(payload['stream_options'], dict):
             payload['stream_options'].setdefault('include_usage', True)
 
+    compacted = None
+    # Apply the CodeArts body budget to the converted OpenAI payload.  This is
+    # the same preflight used by Chat Completions and Responses: historical
+    # images can be replaced, while the latest user turn is kept intact and an
+    # irreducible oversized request stops here instead of becoming a generic
+    # upstream 400/502 retry loop.
+    if platforms.key_platform(key) == 'ca':
+        compacted = codearts_payload.compact_codearts_request(
+            payload, gateway.CA_REQUEST_BODY_MAX_BYTES,
+        )
+        if compacted.removed_images:
+            logger.warning(
+                '[anthropic] CA request compacted %d historical image(s): '
+                '%d -> %d bytes',
+                compacted.removed_images, compacted.before_bytes,
+                compacted.after_bytes,
+            )
+        if compacted.too_large:
+            removed = (
+                f'已省略 {compacted.removed_images} 张较早历史图片，'
+                if compacted.removed_images else ''
+            )
+            message = (
+                f'CodeArts 上游请求体压缩后为 '
+                f'{compacted.after_bytes / (1024 * 1024):.1f} MiB，超过安全上限 '
+                f'{gateway.CA_REQUEST_BODY_MAX_BYTES / (1024 * 1024):.1f} MiB。'
+                f'{removed}当前附件或文本仍无法压到上限内，'
+                '请缩小当前附件或新开会话。'
+            )
+            client_error = {
+                'type': 'error',
+                'error': {'type': 'request_too_large', 'message': message},
+            }
+            gateway._record(
+                key, ip, model, mapped or '', 413, 0, 0, 0, ua, message, False,
+                effort=effort, account_expected=False,
+            )
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key,
+                ua=ua, path=request.url.path, protocol='anthropic', status=413,
+                latency_ms=0, stream=False, error=message,
+                upstream_body=payload, upstream_headers={},
+                trace_id=uuid.uuid4().hex if tap_svc.enabled() else None,
+                client_response=client_error,
+            )
+            return _err(message, 413, 'request_too_large')
+
     # 上游按密钥解析（多上游 / 分组隔离）；绑定缺失或停用时明确报错，不回落。
     try:
         upstream = upstreamsvc.resolve_for_key(key)
@@ -1064,10 +1111,31 @@ async def messages(request: Request):
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            classified = (
+                gateway._codearts_invalid_request_body(
+                    data, resp.text if resp.status_code >= 400 else '',
+                    compacted.after_bytes if compacted else 0,
+                    compacted.removed_images if compacted else 0,
+                )
+                if platforms.key_platform(key) == 'ca' and resp.status_code >= 400
+                else None
+            )
+            client_error = None
+            if classified is not None:
+                status, oai_error = classified
+                obj = oai_error['error']
+                client_error = {
+                    'type': 'error',
+                    'error': {
+                        'type': obj['code'],
+                        'message': obj['message'],
+                    },
+                }
+            rec_status = status if client_error is not None else resp.status_code
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', rec_status,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
                 usage=usage, effort=effort,
@@ -1087,12 +1155,15 @@ async def messages(request: Request):
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/messages', protocol='anthropic',
-                status=resp.status_code, latency_ms=latency, stream=False,
+                status=rec_status, latency_ms=latency, stream=False,
                 payload=data, usage=usage,
                 error=None if resp.status_code < 400 else str(data)[:500],
                 upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_doc,
+                trace_id=trace_id,
+                client_response=client_error if client_error is not None else client_doc,
             )
+            if client_error is not None:
+                return JSONResponse(client_error, status_code=status)
             if resp.status_code >= 400:
                 msg = ''
                 if isinstance(data, dict):
@@ -1136,6 +1207,50 @@ async def messages(request: Request):
         return _err(f'上游不可用：{error}', 502, 'api_error')
 
     status_code = resp.status_code
+
+    if status_code >= 400 and platforms.key_platform(key) == 'ca':
+        raw = await resp.aread()
+        await resp.aclose()
+        await client.aclose()
+        text = raw.decode('utf-8', errors='replace')
+        parsed = None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            pass
+        classified = (
+            gateway._codearts_invalid_request_body(
+                parsed, text,
+                compacted.after_bytes if compacted else 0,
+                compacted.removed_images if compacted else 0,
+            )
+            if platforms.key_platform(key) == 'ca' else None
+        )
+        client_error = None
+        if classified is not None:
+            status, oai_error = classified
+            obj = oai_error['error']
+            client_error = {
+                'type': 'error',
+                'error': {
+                    'type': obj['code'],
+                    'message': obj['message'],
+                },
+            }
+        rec_status = status if client_error is not None else status_code
+        latency = int((time.time() - started) * 1000)
+        gateway._record(key, ip, model, mapped or '', rec_status, 0, 0, latency,
+                        ua, text[:500], True)
+        tap_svc.capture(
+            body=client_body, headers=request.headers.items(), key=key, ua=ua,
+            path=request.url.path, protocol='anthropic', status=rec_status,
+            latency_ms=latency, stream=True, text=text, error=text[:500],
+            upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+            client_response=client_error,
+        )
+        if client_error is not None:
+            return JSONResponse(client_error, status_code=status)
+        return _err(text[:300], status_code, 'api_error')
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()

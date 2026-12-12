@@ -16,7 +16,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import modelcatalog, modelmap, platforms, proxyroutes, codearts, codearts_groups, wb_groups, tap as tap_svc
+from ..services import (modelcatalog, modelmap, platforms, proxyroutes, codearts,
+                       codearts_groups, codearts_payload, wb_groups, tap as tap_svc)
 from ..services.errtext import err_text
 from ..services import inference_stream
 from ..config import _env_int
@@ -25,6 +26,17 @@ from ..routers.security import get_config as get_security_config
 logger = logging.getLogger('workbuddy.gateway')
 
 router = APIRouter(tags=['gateway'])
+
+# The current CodeArts web gateway rejects oversized JSON payloads with a generic
+# "request param is invalid" response.  Four MiB leaves room for text and tools
+# while allowing normal 250k-token text conversations; historical inline images
+# are compacted before forwarding.
+CA_REQUEST_BODY_MAX_BYTES = max(
+    1024 * 1024,
+    min(_env_int('WB_CA_REQUEST_BODY_MAX_BYTES', 4 * 1024 * 1024), 8 * 1024 * 1024),
+)
+CA_REQUEST_TOO_LARGE_EVIDENCE_BYTES = 2 * 1024 * 1024
+CA_INVALID_REQUEST_MARKER = 'InferHub.001001005.400'
 
 
 # 上游 6004 的重置文案：「将在 2026-10-29 16:21:07 UTC+8 重置」。时区后缀必须
@@ -87,6 +99,55 @@ def _model_missing_body(payload: object, text: str) -> dict | None:
     if isinstance(err, dict) and err.get('gateway_hint'):
         body['error']['gateway_hint'] = err['gateway_hint']
     return body
+
+
+def _codearts_invalid_request_body(
+        payload: object, text: str, body_bytes: int, removed_images: int = 0,
+) -> tuple[int, dict] | None:
+    """Turn CodeArts' generic invalid-request response into a stable client error.
+
+    The web gateway reports oversized bodies as ``InferHub.001001005.400`` and
+    the proxy wraps that 400 as a 502. A 5xx makes agent clients resend the same
+    immutable request, so one rejection becomes a retry storm. Keep 4xx for
+    genuinely malformed small requests and use 413 for large requests, which is
+    the condition this upstream code has produced in production.
+    """
+    text_repr = text or ''
+    if not text_repr and payload is not None:
+        text_repr = json.dumps(payload, ensure_ascii=False, default=str)
+    if CA_INVALID_REQUEST_MARKER not in text_repr:
+        return None
+
+    size_mib = max(0, body_bytes) / (1024 * 1024)
+    if body_bytes >= CA_REQUEST_TOO_LARGE_EVIDENCE_BYTES:
+        removed = (
+            f'网关已省略 {removed_images} 张较早历史图片；' if removed_images else ''
+        )
+        message = (
+            f'CodeArts 上游把约 {size_mib:.1f} MiB 的请求判为参数无效 '
+            f'({CA_INVALID_REQUEST_MARKER})。{removed}'
+            '该错误与请求体过大相符，已停止向同一上游重试。'
+            '请缩小当前附件、精简上下文或新开会话。'
+        )
+        return 413, {
+            'error': {
+                'message': message,
+                'type': 'invalid_request_error',
+                'code': 'request_too_large',
+            },
+        }
+
+    message = (
+        f'CodeArts 上游拒绝请求参数 ({CA_INVALID_REQUEST_MARKER})。'
+        '这不是服务暂时不可用，请检查请求字段和附件格式。'
+    )
+    return 400, {
+        'error': {
+            'message': message,
+            'type': 'invalid_request_error',
+            'code': 'codearts_invalid_request',
+        },
+    }
 
 
 def _oai_error(message: str, status: int = 400, err_type: str = 'invalid_request_error',
@@ -1461,7 +1522,47 @@ async def _chat(request: Request, upstream_path: str):
                                            mapped=mapped or '', ua=ua)
     if upstream_err:
         return upstream_err
-    if platforms.key_platform(key) == 'ca' and upstream_path == '/v2/chat/completions':
+    platform = platforms.key_platform(key)
+    compacted = None
+    if platform == 'ca':
+        compacted = codearts_payload.compact_codearts_request(
+            body, CA_REQUEST_BODY_MAX_BYTES)
+        if compacted.removed_images:
+            logger.warning(
+                '[gateway] CA request compacted %d historical image(s): %d -> %d bytes',
+                compacted.removed_images, compacted.before_bytes, compacted.after_bytes,
+            )
+        if compacted.too_large:
+            size_mb = compacted.after_bytes / (1024 * 1024)
+            removed = (
+                f'已省略 {compacted.removed_images} 张较早历史图片；'
+                if compacted.removed_images else ''
+            )
+            message = (
+                f'CodeArts 请求体为 {size_mb:.1f} MiB，超过安全上限 '
+                f'{CA_REQUEST_BODY_MAX_BYTES / (1024 * 1024):.1f} MiB。'
+                f'{removed}当前附件或文本仍无法压到上限内，'
+                '请缩小当前附件或新开会话。'
+            )
+            client_error = {
+                'error': {
+                    'message': message,
+                    'type': 'invalid_request_error',
+                    'code': 'request_too_large',
+                },
+            }
+            _record(key, ip, requested_model or '', mapped or '', 413, 0, 0, 0, ua,
+                    message, stream, effort=effort, account_expected=False)
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=request.url.path, protocol='chat', status=413, latency_ms=0,
+                stream=stream, error=message, upstream_body=body,
+                upstream_headers={},
+                trace_id=uuid.uuid4().hex if tap_svc.enabled() else None,
+                client_response=client_error,
+            )
+            return _oai_error(message, 413, 'invalid_request_error', 'request_too_large')
+    if platform == 'ca' and upstream_path == '/v2/chat/completions':
         upstream_path = '/v1/chat/completions'
     url = f'{upstream["base_url"]}{upstream_path}'
     # 转发头只构造一次：既给 httpx，也给抓包（「网关发了什么请求头」是双视角的
@@ -1500,9 +1601,20 @@ async def _chat(request: Request, upstream_path: str):
             #（那会让只有 json() 的响应对象直接炸，也白读一遍大响应体）。
             text_repr = resp.text[:2000] if resp.status_code >= 400 else ''
             missing = _model_missing_body(data, text_repr) if resp.status_code >= 500 else None
+            client_error = (
+                _codearts_invalid_request_body(
+                    data, text_repr, compacted.after_bytes,
+                    compacted.removed_images if compacted else 0,
+                )
+                if platform == 'ca' and resp.status_code >= 400 else None
+            )
             # 记账用「实际回给客户端的」状态码：11102 改判成 404 之后，日志里再写
             # 503 会让人以为号池挂了（与响应体不一致）。
-            rec_status = 404 if missing is not None else resp.status_code
+            rec_status = (
+                client_error[0] if client_error is not None
+                else 404 if missing is not None
+                else resp.status_code
+            )
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
@@ -1515,7 +1627,10 @@ async def _chat(request: Request, upstream_path: str):
                 latency_ms=latency, stream=False, payload=data, usage=usage,
                 error=error, upstream_body=body, upstream_headers=up_headers,
                 trace_id=trace_id,
+                client_response=client_error[1] if client_error is not None else None,
             )
+            if client_error is not None:
+                return JSONResponse(client_error[1], status_code=client_error[0])
             if missing is not None:
                 return JSONResponse(missing, status_code=404)
             retry_after = None
@@ -1569,7 +1684,18 @@ async def _chat(request: Request, upstream_path: str):
             payload = None
         latency = int((time.time() - started) * 1000)
         missing = _model_missing_body(payload, text) if status_code >= 500 else None
-        rec_status = 404 if missing is not None else status_code
+        client_error = (
+            _codearts_invalid_request_body(
+                payload, text, compacted.after_bytes,
+                compacted.removed_images if compacted else 0,
+            )
+            if platform == 'ca' else None
+        )
+        rec_status = (
+            client_error[0] if client_error is not None
+            else 404 if missing is not None
+            else status_code
+        )
         _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
                 latency, ua, text[:500], True, effort=effort)
         # Diagnostic capture must also include failures before the SSE stream starts.
@@ -1578,7 +1704,10 @@ async def _chat(request: Request, upstream_path: str):
             path=upstream_path, protocol='chat', status=rec_status,
             latency_ms=latency, stream=True, text=text, error=text[:500],
             upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
+            client_response=client_error[1] if client_error is not None else None,
         )
+        if client_error is not None:
+            return JSONResponse(client_error[1], status_code=client_error[0])
         if missing is not None:
             return JSONResponse(missing, status_code=404)
         headers = _retry_after_header(
