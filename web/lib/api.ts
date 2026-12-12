@@ -574,7 +574,7 @@ export const codeartsApi = {
   autoCheckin: () => get<import('./types').CodeArtsAutoCheckin>('/api/ca/auto-checkin'),
   saveAutoCheckin: (body: {enabled?: boolean; times?: string[]; jitter_minutes?: number}) =>
     patch<import('./types').CodeArtsAutoCheckin>('/api/ca/auto-checkin', body),
-  update: (accountId: string, body: {enabled?: boolean; nickname?: string}) => patch<{ok: boolean}>(
+  update: (accountId: string, body: {enabled?: boolean; nickname?: string; phone?: string}) => patch<{ok: boolean}>(
     `/api/ca/accounts/${encodeURIComponent(accountId)}`, body),
   remove: (accountId: string) => del<{ok: boolean}>(`/api/ca/accounts/${encodeURIComponent(accountId)}`),
   refresh: (accountId: string) => post<{ok: boolean}>(`/api/ca/accounts/${encodeURIComponent(accountId)}/refresh`),

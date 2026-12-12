@@ -22,6 +22,7 @@ export interface CodeArtsAccount {
   platform: 'ca';
   group_id?: number | null;
   nickname: string;
+  phone: string;
   enabled: boolean;
   expires_at: number | null;
   is_expired: boolean;

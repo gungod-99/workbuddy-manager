@@ -37,6 +37,18 @@ class AssignGroupIn(BaseModel):
 class AccountPatch(BaseModel):
     enabled: bool | None = None
     nickname: str | None = Field(default=None, min_length=1, max_length=128)
+    phone: str | None = Field(default=None, max_length=32)
+
+    @field_validator('phone')
+    @classmethod
+    def valid_phone(cls, value):
+        import re
+        if value is None:
+            return value
+        value = ' '.join(value.split())
+        if value and not re.fullmatch(r'[0-9+() -]{6,32}', value):
+            raise ValueError('手机号只能包含数字、空格、括号、加号和横线')
+        return value
 
 
 class AutoCheckinIn(BaseModel):
@@ -57,7 +69,11 @@ class AutoCheckinIn(BaseModel):
 
 @router.get('/accounts')
 async def list_accounts(user: dict = Depends(security.current_user)) -> dict:
-    return {'platform': 'ca', 'accounts': await _call(codearts.accounts())}
+    rows = await _call(codearts.accounts())
+    if user.get('role') != 'admin':
+        rows = [{**row, 'phone': codearts.mask_phone(row.get('phone', ''))}
+                for row in rows]
+    return {'platform': 'ca', 'accounts': rows}
 
 
 @router.get('/dashboard')

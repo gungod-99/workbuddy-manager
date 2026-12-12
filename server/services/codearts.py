@@ -20,6 +20,7 @@ _pending: dict[str, dict] = {}
 LOGIN_SECONDS = 180
 _checkin_lock = threading.Lock()
 _schedule_lock = threading.Lock()
+_ACCOUNT_CONTACTS_KEY = 'codearts_account_contacts'
 
 
 class CodeArtsError(Exception):
@@ -92,6 +93,7 @@ def _account(raw: dict) -> dict:
     return {
         'id': str(raw.get('id') or ''), 'platform': 'ca',
         'nickname': str(raw.get('nickname') or raw.get('id') or '')[:128],
+        'phone': str(raw.get('phone') or raw.get('mobile') or '')[:32],
         'enabled': raw.get('enabled') is not False,
         'expires_at': expiration, 'is_expired': bool(expiration and expiration <= time.time()),
         'created_at': _seconds(raw.get('createdAt')),
@@ -103,6 +105,24 @@ def _account(raw: dict) -> dict:
                               for mid, at in rates.items() if isinstance(rates, dict)
                               and isinstance(at, (int, float)) and at > time.time() * 1000},
     }
+
+
+def _account_contacts() -> dict[str, str]:
+    value = db.get_setting(_ACCOUNT_CONTACTS_KEY, {}) or {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(account_id): str(phone)[:32]
+            for account_id, phone in value.items()
+            if phone and str(account_id).startswith('codearts-')}
+
+
+def mask_phone(phone: str) -> str:
+    digits = re.sub(r'\D', '', phone or '')
+    if len(digits) <= 4:
+        return '*' * len(digits)
+    if len(digits) <= 7:
+        return '*' * (len(digits) - 2) + digits[-2:]
+    return digits[:3] + '****' + digits[-4:]
 
 
 def _prune_pending() -> None:
@@ -124,10 +144,26 @@ async def accounts() -> list[dict]:
                and a.get('provider') == 'codearts' and a.get('id')}
     codearts_groups.prune_missing(snapshot, present | set(_pending))
     groups = codearts_groups.memberships()
-    return [{**_account(a), 'group_id': groups.get(str(a.get('id')))}
-            for a in rows if isinstance(a, dict) and a.get('provider') == 'codearts'
-            and not (_pending.get(str(a.get('id')), {}).get('cancelled')
-                     and a.get('source') not in ('file', 'env', 'runtime', 'memory'))]
+    contacts = _account_contacts()
+    live = present | set(_pending)
+    stale_contacts = set(contacts) - live
+    if stale_contacts:
+        for account_id in stale_contacts:
+            contacts.pop(account_id, None)
+        db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
+    out = []
+    for raw in rows:
+        if not isinstance(raw, dict) or raw.get('provider') != 'codearts':
+            continue
+        account_id = str(raw.get('id'))
+        if (_pending.get(account_id, {}).get('cancelled')
+                and raw.get('source') not in ('file', 'env', 'runtime', 'memory')):
+            continue
+        account = _account(raw)
+        account['phone'] = contacts.get(account_id) or account['phone']
+        account['group_id'] = groups.get(account_id)
+        out.append(account)
+    return out
 
 
 async def require_account(account_id: str, *, allow_pending: bool = False) -> None:
@@ -239,8 +275,19 @@ async def cancel_login(account_id: str) -> dict:
 
 async def update_account(account_id: str, patch: dict) -> dict:
     await require_account(account_id)
-    await rpc('account.update', {'accountId': account_id, 'patch': patch})
-    invalidate_catalog()
+    patch = dict(patch)
+    phone_changed = 'phone' in patch
+    phone = str(patch.pop('phone') or '').strip()
+    if patch:
+        await rpc('account.update', {'accountId': account_id, 'patch': patch})
+        invalidate_catalog()
+    if phone_changed:
+        contacts = _account_contacts()
+        if phone:
+            contacts[account_id] = phone[:32]
+        else:
+            contacts.pop(account_id, None)
+        db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
     return {'ok': True}
 
 
@@ -249,6 +296,9 @@ async def delete_account(account_id: str) -> dict:
     await rpc('account.delete', {'accountId': account_id})
     from . import codearts_groups
     codearts_groups.assign([account_id], None)
+    contacts = _account_contacts()
+    if contacts.pop(account_id, None) is not None:
+        db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
     _pending.pop(account_id, None)
     invalidate_catalog()
     return {'ok': True}

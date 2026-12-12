@@ -1,7 +1,7 @@
 'use client';
 
 import {useRef, useState} from 'react';
-import {CheckCircle2, Coins, FolderCog, Loader2, Pause, Play, Plus, RefreshCw, Search, Trash2, Users} from 'lucide-react';
+import {Check, CheckCircle2, Coins, FolderCog, Loader2, Pause, Pencil, Phone, Play, Plus, RefreshCw, Search, Trash2, Users, X} from 'lucide-react';
 import {codeartsApi, errText} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {useT} from '@/lib/i18n/provider';
@@ -43,21 +43,23 @@ export function CodeArtsAccounts() {
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshingCredits, setRefreshingCredits] = useState(false);
   const [details, setDetails] = useState<CodeArtsCreditAccount | null>(null);
+  const [phoneEditor, setPhoneEditor] = useState<string | null>(null);
+  const [phoneDraft, setPhoneDraft] = useState('');
   const operationLock = useRef(false);
   const accounts = values.accounts?.accounts ?? EMPTY;
   const credits = values.credits;
   const groups = values.groups?.groups ?? [];
   const balances = new Map(credits?.accounts.map((a) => [a.account_id, a]) ?? []);
-  const filtered = accounts.filter((a) => `${a.nickname} ${a.id}`.toLowerCase().includes(query.toLowerCase())
+  const filtered = accounts.filter((a) => `${a.nickname} ${a.phone} ${a.id}`.toLowerCase().includes(query.toLowerCase())
     && (groupFilter === 'all' || (groupFilter === 'ungrouped' ? a.group_id == null : a.group_id === Number(groupFilter))));
   const selectedVisible = filtered.filter((a) => selected.has(a.id)).map((a) => a.id);
   const active = accounts.filter((a) => a.enabled && !a.is_expired && a.credential_status === 'available').length;
 
   const operate = async (id: string, action: () => Promise<unknown>) => {
-    if (operationLock.current) return;
+    if (operationLock.current) return false;
     operationLock.current = true; setBusy(id);
-    try {await action(); notify.ok(t('ca.saved')); await reload();}
-    catch (e) {notify.err(errText(e));}
+    try {await action(); notify.ok(t('ca.saved')); await reload(); return true;}
+    catch (e) {notify.err(errText(e)); return false;}
     finally {operationLock.current = false; setBusy(null);}
   };
   const refreshCredits = async () => {
@@ -127,6 +129,7 @@ export function CodeArtsAccounts() {
               checked={filtered.length > 0 && selectedVisible.length === filtered.length}
               onChange={(event) => setSelected(new Set(event.target.checked ? filtered.map((a) => a.id) : []))} /></TableHead>}
             <TableHead className="h-11 pl-5 text-left">{t('metric.name')}</TableHead>
+            <TableHead className="text-left">{t('ca.phone')}</TableHead>
             <TableHead className="text-left">{t('ca.groups.label')}</TableHead>
             <TableHead className="text-left">{t('ca.balance')}</TableHead>
             <TableHead className="text-left">{t('ca.todayCheckin')}</TableHead>
@@ -143,6 +146,21 @@ export function CodeArtsAccounts() {
                 <TableCell className="py-4 pl-5 text-left">
                   <div className="max-w-[220px] truncate font-medium" title={a.nickname}>{a.nickname}</div>
                   <div className="mt-1 font-mono text-[10px] text-muted-foreground">{a.id}</div>
+                </TableCell>
+                <TableCell className="text-left">
+                  {isAdmin && phoneEditor === a.id ? <form className="flex items-center gap-1" onSubmit={async (event) => {
+                    event.preventDefault();
+                    if (await operate(a.id, () => codeartsApi.update(a.id, {phone: phoneDraft}))) setPhoneEditor(null);
+                  }}>
+                    <Input autoFocus inputMode="tel" maxLength={32} value={phoneDraft} onChange={(event) => setPhoneDraft(event.target.value)}
+                      aria-label={t('ca.phone')} className="h-8 w-36 rounded-full text-xs" />
+                    <Button type="submit" size="icon" variant="ghost" className="size-8 rounded-full" aria-label={t('common.save')}><Check /></Button>
+                    <Button type="button" size="icon" variant="ghost" className="size-8 rounded-full" aria-label={t('common.cancel')} onClick={() => setPhoneEditor(null)}><X /></Button>
+                  </form> : <div className="flex min-w-32 items-center gap-1">
+                    <span className="flex items-center gap-1 text-xs tabular-nums" title={t('ca.phoneHint')}>{a.phone ? <><Phone className="size-3 text-muted-foreground" />{a.phone}</> : '—'}</span>
+                    {isAdmin && <Button size="icon" variant="ghost" disabled={busy !== null} className="size-7 rounded-full text-muted-foreground"
+                      aria-label={t('ca.setPhone', {name: a.nickname})} title={t('ca.phoneHint')} onClick={() => {setPhoneDraft(a.phone); setPhoneEditor(a.id);}}><Pencil /></Button>}
+                  </div>}
                 </TableCell>
                 <TableCell className="text-left">{isAdmin ? <Select value={a.group_id == null ? 'ungrouped' : String(a.group_id)}
                   disabled={busy !== null || !!errors.groups} onValueChange={(value) => void operate(a.id,
