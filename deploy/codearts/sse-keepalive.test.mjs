@@ -192,7 +192,15 @@ async function convertMessage(raw, provider, model) {
   writeFileSync(join(library, 'llm-adapter.js'), `class Adapter {
     async *stream(options) {
         let credential = await this.options.resolveCredential(options.model, options.sessionId);
+        if (credential === undefined || Date.parse(credential.expires_at) <= Date.now()) {
+            await this.options.refresh();
+            credential = await this.options.resolveCredential(options.model, options.sessionId);
+        }
+        if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
+            throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');
+        }
         let authRefreshed = false;
+        const rateLimitTried = new Set();
                 if (isAuthError(response.status, errorText) && !authRefreshed) {
                     authRefreshed = true;
                     await this.options.refresh();
@@ -201,6 +209,10 @@ async function convertMessage(raw, provider, model) {
                         throw new LlmError('codearts: credential missing after refresh; log in again', 'MISSING_CREDENTIAL');
                     }
                     continue;
+                }
+                if (response.status >= 400) {
+                        const code = httpErrorCode(response.status, errorText);
+                        throw new LlmError(\x60codearts: model request failed with HTTP \x24{response.status}\x60, code, { status: response.status });
                 }
         const body = {
             prompt_cache_key: this.sessionId,

@@ -9,6 +9,7 @@ const capabilityPath = '/v1/wb-account-scope';
 const pools = new WeakMap();
 export const routingTtlMs = 30 * 60 * 1000;
 export const authCooldownTtlMs = 60 * 1000;
+export const credentialCooldownTtlMs = 60 * 1000;
 const maxBindings = 10_000;
 const maxCursors = 1_000;
 
@@ -157,6 +158,16 @@ export function deferRoutingAccount(pool, accountId, ttlMs = authCooldownTtlMs) 
     now + Math.max(1, Number.isFinite(ttlMs) ? ttlMs : authCooldownTtlMs));
 }
 
+// An access token that has expired cannot be used, and an account whose refresh
+// token was already consumed cannot renew it. Keeping such an entry as a
+// candidate makes every new conversation pay a failed token request before any
+// upstream call, so exclude it rather than let it absorb traffic.
+export function unusableRoutingAccount(entry, now = Date.now()) {
+  const expiresAt = Number(entry?.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= now
+    && entry?.refreshable === false;
+}
+
 // This returns undefined outside a signed inference request, preserving the
 // official pool's model/management behavior. No lock spans credential or model IO.
 export function pickRoutingAccount(pool, provider, modelId, excludeIds) {
@@ -174,13 +185,17 @@ async function choose(pool, scope, modelId, excludeIds) {
   const bindingKey = scope.routing.session ? scope.routing.namespace + ':' + scope.routing.session : null;
   const cursorKey = scope.accounts === null ? '*' : digest([...scope.accounts].sort().join('\0'));
   const excluded = new Set(excludeIds || []);
+  let lastError;
   for (;;) {
     if (scope.done) return null;
-    const allowed = pool.candidateAccounts('codearts', modelId, excluded).filter(scopeAllows);
+    const allowed = pool.candidateAccounts('codearts', modelId, excluded)
+      .filter(scopeAllows)
+      .filter((candidate) => !unusableRoutingAccount(candidate, now));
     const healthy = allowed.filter((candidate) => !state.cooldowns.has(candidate.id));
     const candidates = healthy.length > 0 ? healthy : allowed;
     if (!candidates.length) {
       if (bindingKey) state.bindings.delete(bindingKey);
+      if (lastError) throw lastError;
       return null;
     }
     const binding = bindingKey && state.bindings.get(bindingKey);
@@ -206,7 +221,13 @@ async function choose(pool, scope, modelId, excludeIds) {
     } catch (error) {
       release(scope);
       if (bindingKey && state.bindings.get(bindingKey)?.id === entry.id) state.bindings.delete(bindingKey);
-      throw error;
+      // A broken credential is an account-level failure. Cooling this entry and
+      // trying the next candidate keeps one dead login from failing the whole
+      // request with a gateway 502.
+      lastError = error;
+      excluded.add(entry.id);
+      state.cooldowns.set(entry.id, Date.now() + credentialCooldownTtlMs);
+      continue;
     }
     if (scope.done || scope.reservation !== reservation) return null;
     // Account policy can change while an asynchronous credential is resolved.

@@ -72,7 +72,7 @@ test('actual patched CA messages preserve model efforts and real assistant reaso
     const messagesPath = join(app, 'node_modules/dsh-providers-hub/lib/openai-gateway/messages.js');
     writeFileSync(messagesPath, readFileSync(messagesPath, 'utf8').replaceAll(/\r?\n/g, '\r\n'));
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 5);
+    assert.equal(patched.version, 6);
     assert.equal(patchLibrary(app).patched, 0,
       'CRLF patch must be idempotent');
     const messages = await import(pathToFileURL(
@@ -160,7 +160,7 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     // A private copy prevents tests from modifying an installed application.
     cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 5);
+    assert.equal(patched.version, 6);
     assert.equal(patchLibrary(app).patched, 0, 'the runtime patch must remain idempotent');
     const load = (name) => import(pathToFileURL(join(patched.library, name)).href);
     const [{CodeArtsAdapter}, {AccountPool}, {withRouting, routingSnapshot}] = await Promise.all([
@@ -325,6 +325,102 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
     assert.equal(posts.at(-1).account, 'codearts-b',
       'the conversation must remain bound to the account that recovered it');
     assert.equal(active(), 0);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('a dead refresh token and an upstream 502 move the request to another account', {
+  skip: !testApp && 'set WB_CA_TEST_APP to a complete installed codearts2api v0.1.12 app',
+  timeout: 30_000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'wb-ca-credential-failover-'));
+  const app = join(directory, 'app');
+  try {
+    cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
+    patchLibrary(app);
+    const load = (name) => import(pathToFileURL(join(app, 'node_modules/dsh-providers-hub/lib', name)).href);
+    const [{CodeArtsAdapter}, {AccountPool}, {withRouting}] = await Promise.all([
+      load('llm-adapter.js'), load('account-pool.js'), load('wb-account-scope.mjs'),
+    ]);
+    const rows = ['a', 'b'].map((name) => ({
+      id: 'codearts-' + name, provider: 'codearts', enabled: true,
+      credentialRef: 'fixture_' + name,
+    }));
+    const pool = Object.create(AccountPool.prototype);
+    pool.readAccounts = () => rows;
+    const expired = new Date(Date.now() - 3_600_000).toISOString();
+    const validExpiry = new Date(Date.now() + 3_600_000).toISOString();
+    pool.ctx = {
+      credentials: {resolve: async (ref) => {
+        const row = rows.find((entry) => entry.credentialRef === ref);
+        const credential = fakeCredential(ref);
+        credential.expires_at = row.id === 'codearts-a' ? expired : validExpiry;
+        return {value: JSON.stringify(credential)};
+      }},
+      logger: {info() {}, warn() {}},
+    };
+    const updates = [];
+    pool.updateAccount = async (id, patch) => { updates.push({id, patch}); };
+    const identities = new Map();
+    for (const row of rows) {
+      const credential = await pool.resolveCredentialByRef(row.credentialRef);
+      identities.set(credential.access_key_id, row.id);
+    }
+    const posts = [];
+    const deadToken = () => Object.assign(new Error('CodeArts token request failed: 400 '
+      + '{"error_code":"STS5.1806","error_msg":"invalid refresh token: '
+      + "'the refresh token has been used'\"}"), {name: 'RefreshTokenExpiredError'});
+    let mode = 'dead-refresh';
+    let failNext = 0;
+    const refreshed = [];
+    const adapter = new CodeArtsAdapter({
+      accountPool: pool,
+      resolveCredential: async () => (await pool.getAvailableAccount('codearts', ''))?.credential,
+      refresh: async () => {
+        const current = await pool.getAvailableAccount('codearts', '');
+        refreshed.push(current?.entry.id);
+        if (mode === 'dead-refresh' && current?.entry.id === 'codearts-a') throw deadToken();
+      },
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return Response.json({status: 'working', queue_position: 0});
+        const headers = new Headers(init.headers);
+        const account = identities.get(signingIdentity(headers));
+        posts.push({account, body: JSON.parse(init.body)});
+        if (mode === 'upstream-502' && failNext-- > 0) {
+          return Response.json({error: {code: 'bad_gateway', message: 'fixture 502'}}, {status: 502});
+        }
+        return success();
+      },
+    });
+    const namespace = hash('fixture-credential-failover');
+    const run = (session) => withRouting({
+      accounts: ['codearts-a', 'codearts-b'],
+      routing: {v: 1, namespace, session: hash(session)},
+    }, () => collect(adapter, {
+      provider: 'codearts', model: 'routing-fixture', maxTokens: 16, tools: [],
+      messages: [{role: 'user', content: [{type: 'text', text: 'fixture prompt'}]}],
+      signal: new AbortController().signal,
+    }));
+
+    const first = await run('dead-login');
+    assert.equal(first.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join(''), 'OK');
+    assert.equal(posts.at(-1).account, 'codearts-b',
+      'a consumed refresh token must not fail the request with 502');
+    assert.deepEqual(refreshed, ['codearts-a']);
+    assert.deepEqual(updates, [{id: 'codearts-a', patch: {refreshable: false}}]);
+
+    mode = 'upstream-502';
+    failNext = 1;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const before = posts.length;
+    const second = await run('gateway-502');
+    assert.equal(second.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join(''), 'OK');
+    const attempts = posts.slice(before).map((post) => post.account);
+    assert.equal(attempts.length, 2,
+      'an upstream 502 must retry on the next account instead of surfacing to the client');
+    assert.notEqual(attempts[0], attempts[1],
+      'the retry after 502 must use a different account');
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }

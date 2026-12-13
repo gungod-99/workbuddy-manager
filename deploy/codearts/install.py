@@ -201,7 +201,8 @@ def restore_on_failure(destination: Path, connection: Path, unit: Path):
     gateway = destination / 'app/dist-server/modules/gateway'
     paths = [library / 'account-pool.js', library / 'openai-gateway/server.js',
              library / 'openai-gateway/messages.js', library / 'llm-adapter.js',
-             library / 'wb-account-scope.mjs', library / 'wb-sse-keepalive.mjs',
+             library / 'wb-account-scope.mjs', library / 'wb-ca-credential.mjs',
+             library / 'wb-sse-keepalive.mjs',
              gateway / 'gateway.controller.js', gateway / 'wb-proxy-lifecycle.mjs', connection, unit]
     saved = {}
     for index, path in enumerate(paths):

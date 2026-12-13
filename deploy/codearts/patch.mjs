@@ -116,9 +116,64 @@ export function patchLibrary(app) {
       return importOnce(result, "import {scopeAllows as wbScopeAllows} from './wb-account-scope.mjs';\n");
     }},
     {path: join(library, 'llm-adapter.js'), transform(original) {
-      let result = replaceOnce(original,
-        '    async *stream(options) {\n        let credential = await this.options.resolveCredential(options.model, options.sessionId);',
-        '    async *stream(options) {\n        wbStartRouting(options.model);\n        const wbIds = wbRoutingIds(this.chatId, this.sessionId);\n        let credential = await this.options.resolveCredential(options.model, options.sessionId);', 'adapter request identities');
+      let result = original;
+      const identityMarker = '        const wbIds = wbRoutingIds(this.chatId, this.sessionId);';
+      if (!result.includes(identityMarker)) {
+        result = replaceOnce(result,
+          '    async *stream(options) {\n        let credential',
+          '    async *stream(options) {\n        wbStartRouting(options.model);\n        const wbIds = wbRoutingIds(this.chatId, this.sessionId);\n        let credential',
+          'adapter request identities');
+      }
+      result = replaceOnce(result,
+        '        let credential = await this.options.resolveCredential(options.model, options.sessionId);\n'
+        + '        if (credential === undefined || Date.parse(credential.expires_at) <= Date.now()) {\n'
+        + '            await this.options.refresh();\n'
+        + '            credential = await this.options.resolveCredential(options.model, options.sessionId);\n'
+        + '        }\n'
+        + '        if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {\n'
+        + "            throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');\n"
+        + '        }\n',
+        '        let credential;\n'
+        + '        try {\n'
+        + '            credential = await wbAcquireCredential(this.options, options.model, options.sessionId, wbDeferRoutingAccount);\n'
+        + '        }\n'
+        + '        catch (error) {\n'
+        + "            throw new LlmError(error?.message || 'codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');\n"
+        + '        }\n'
+        + '        if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {\n'
+        + "            throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');\n"
+        + '        }\n',
+        'adapter credential failover');
+      result = replaceOnce(result,
+        '        const rateLimitTried = new Set();\n',
+        '        const rateLimitTried = new Set();\n'
+        + '        let wbServerRetryCount = 0;\n'
+        + '        const wbServerCooldownMs = 30_000;\n',
+        'adapter server retry counter');
+      result = replaceOnce(result,
+        '                        const code = httpErrorCode(response.status, errorText);\n'
+        + '                        throw new LlmError(`codearts: model request failed with HTTP ${response.status}`, code, { status: response.status });',
+        '                        const code = httpErrorCode(response.status, errorText);\n'
+        + '                        // A gateway 502/503/504 is frequently account-specific. Retrying the\n'
+        + '                        // same credential turns one bad account into a retry storm, so move\n'
+        + '                        // the request to the next candidate before surfacing the failure.\n'
+        + '                        if (this.options.accountPool && currentAccountId\n'
+        + '                            && response.status >= 500 && wbServerRetryCount < 2) {\n'
+        + '                            wbServerRetryCount += 1;\n'
+        + '                            wbDeferRoutingAccount(this.options.accountPool, currentAccountId, wbServerCooldownMs);\n'
+        + '                            rateLimitTried.add(currentAccountId);\n'
+        + '                            const wbNext = await this.options.accountPool.getAvailableAccount('
+        + "'codearts', options.model, rateLimitTried);\n"
+        + '                            if (wbNext && !rateLimitTried.has(wbNext.entry.id)) {\n'
+        + '                                rateLimitTried.add(wbNext.entry.id);\n'
+        + '                                credential = wbNext.credential;\n'
+        + '                                currentAccountId = wbNext.entry.id;\n'
+        + '                                authRefreshed = false;\n'
+        + '                                continue;\n'
+        + '                            }\n'
+        + '                        }\n'
+        + '                        throw new LlmError(`codearts: model request failed with HTTP ${response.status}`, code, { status: response.status });',
+        'adapter server account rotation');
       result = replaceOnce(result, '            prompt_cache_key: this.sessionId,',
         '            prompt_cache_key: wbIds.cacheKey,', 'adapter cache identity');
       result = replaceOnce(result, "            headers.set('Chat-Id', this.chatId);",
@@ -167,7 +222,9 @@ export function patchLibrary(app) {
       const oldImport = "import {routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
       const newImport = "import {deferRoutingAccount as wbDeferRoutingAccount, routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
       if (result.includes(oldImport)) result = replaceOnce(result, oldImport, newImport, 'adapter routing import');
-      return importOnce(result, newImport);
+      result = importOnce(result, newImport);
+      return importOnce(result,
+        "import {acquireCodeArtsCredential as wbAcquireCredential} from './wb-ca-credential.mjs';\n");
     }},
     {path: join(app, 'dist-server/modules/gateway/gateway.controller.js'), transform(original) {
       let result = replaceOnce(original, '        let upstream;\n        try {',
@@ -191,6 +248,7 @@ export function patchLibrary(app) {
   const here = dirname(fileURLToPath(import.meta.url));
   const helpers = [
     [join(library, 'wb-account-scope.mjs'), readFileSync(join(here, 'account-scope.mjs'))],
+    [join(library, 'wb-ca-credential.mjs'), readFileSync(join(here, 'credential-failover.mjs'))],
     [join(library, 'wb-sse-keepalive.mjs'), readFileSync(join(here, 'sse-keepalive.mjs'))],
     [join(app, 'dist-server/modules/gateway/wb-proxy-lifecycle.mjs'), readFileSync(join(here, 'proxy-lifecycle.mjs'))],
   ];
@@ -199,7 +257,7 @@ export function patchLibrary(app) {
   }
   for (const [path, content] of helpers) write(path, content);
   for (const target of staged) if (target.result !== target.original) write(target.path, target.result);
-  return {version: 5, patched: staged.filter((target) => target.result !== target.original).length, library};
+  return {version: 6, patched: staged.filter((target) => target.result !== target.original).length, library};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
