@@ -3,7 +3,8 @@ import {AsyncResource} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {
-  finishRouting, pickRoutingAccount, routingIds, routingSnapshot, routingTtlMs,
+  defaultWindowCapacity, defaultWindowMs, finishRouting, markRoutingAccountSaturated,
+  pickRoutingAccount, routingIds, routingSnapshot, routingTtlMs, routingWaitMs,
   scopeAllows, withRouting, withScope,
 } from './account-scope.mjs';
 
@@ -279,6 +280,75 @@ test('chat and cache IDs remain stable per conversation while request session ID
   assert.equal(await selectedId(pool, null), 'codearts-a');
   assert.equal(await selectedId(pool, null), 'codearts-b');
   assert.equal(routingSnapshot(pool).bindings, 0);
+});
+
+async function withClock(callback) {
+  const originalNow = Date.now;
+  const clock = {now: 1_900_000_000_000};
+  Date.now = () => clock.now;
+  try {
+    return await callback(clock);
+  } finally {
+    Date.now = originalNow;
+  }
+}
+
+test('a conversation spills to an account with room once its upstream window is full', {concurrency: false}, async () => {
+  assert.equal(defaultWindowCapacity, 3);
+  assert.ok(defaultWindowMs >= 60_000);
+  await withClock(async (clock) => {
+    const pool = makePool();
+    for (let turn = 0; turn < defaultWindowCapacity; turn += 1) {
+      assert.equal(await selectedId(pool, 'busy'), 'codearts-a');
+      clock.now += 5_000;
+    }
+    assert.equal(routingSnapshot(pool).window['codearts-a'], 3);
+    assert.equal(await selectedId(pool, 'busy'), 'codearts-b',
+      'a fourth request inside the window must not queue behind the full account');
+    assert.equal(await selectedId(pool, 'busy'), 'codearts-b', 'the spill account becomes the binding');
+    assert.equal(await selectedId(pool, 'other'), 'codearts-c');
+    clock.now += defaultWindowMs;
+    assert.equal(await selectedId(pool, 'busy'), 'codearts-b');
+    assert.deepEqual(routingSnapshot(pool).window, {'codearts-b': 1});
+    assert.equal(active(pool), 0);
+  });
+});
+
+test('an upstream concurrency rejection skips the account without counting the rejected attempt', {concurrency: false}, async () => {
+  await withClock(async (clock) => {
+    const pool = makePool();
+    await withRouting(request('rejected'), async () => {
+      assert.equal((await pickRoutingAccount(pool, 'codearts', 'test-model')).entry.id, 'codearts-a');
+      assert.equal(routingSnapshot(pool).window['codearts-a'], 1);
+      const cooling = markRoutingAccountSaturated(pool, 'codearts-a');
+      assert.ok(cooling >= 2_000 && cooling <= defaultWindowMs);
+      assert.equal(routingSnapshot(pool).window['codearts-a'], undefined,
+        'a rejected attempt took no upstream slot');
+      assert.equal((await pickRoutingAccount(pool, 'codearts', 'test-model', new Set())).entry.id, 'codearts-b');
+      assert.equal(routingWaitMs(pool, 'codearts-b'), 0, 'the replacement can be used immediately');
+      assert.ok(routingWaitMs(pool, 'codearts-a') > 0);
+    });
+    assert.equal(await selectedId(pool, 'fresh'), 'codearts-c', 'new work also avoids the saturated account');
+    clock.now += defaultWindowMs + 1;
+    assert.equal(routingWaitMs(pool, 'codearts-a'), 0);
+    assert.equal(active(pool), 0);
+  });
+});
+
+test('when every account is saturated the earliest free account is chosen with a bounded wait', {concurrency: false}, async () => {
+  await withClock(async (clock) => {
+    const pool = makePool([account('a'), account('b')]);
+    const start = clock.now;
+    for (let turn = 0; turn < 3; turn += 1) assert.equal(await selectedId(pool, 'first'), 'codearts-a');
+    clock.now += 10_000;
+    for (let turn = 0; turn < 3; turn += 1) assert.equal(await selectedId(pool, 'second'), 'codearts-b');
+    clock.now += 10_000;
+    await withRouting(request('third'), async () => {
+      assert.equal((await pickRoutingAccount(pool, 'codearts', 'test-model')).entry.id, 'codearts-a');
+      assert.equal(routingWaitMs(pool, 'codearts-a'), start + defaultWindowMs - clock.now,
+        'the wait ends when the oldest start leaves the window, ignoring the caller itself');
+    });
+  });
 });
 
 test('a sticky lease rolls on activity and expires after thirty minutes idle', {concurrency: false}, async () => {

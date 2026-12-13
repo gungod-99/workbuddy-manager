@@ -199,8 +199,20 @@ async function convertMessage(raw, provider, model) {
         if (credential === undefined || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
             throw new LlmError('codearts: no usable credential; log in first', 'MISSING_CREDENTIAL');
         }
+        let queueAttempts = 0;
         let authRefreshed = false;
         const rateLimitTried = new Set();
+            queueAttempts += 1;
+            if (queueAttempts > QUEUE_MAX_ATTEMPTS) {
+                throw new LlmError('codearts: queue wait timed out after 30 minutes', 'QUEUE');
+            }
+            if (options.signal?.aborted)
+                throw new LlmError('codearts: request aborted while waiting in queue', 'QUEUE');
+            const status = await this.queryQueueStatus(credential, options.model, options.signal);
+            if (status?.status === 'error' || status?.status === 'queue_full') {
+                throw new LlmError(\x60codearts: \x24{status.message || \x60queue status: \x24{status.status}\x60}\x60, 'QUEUE');
+            }
+            await delay(QUEUE_RETRY_DELAY_MS, options.signal);
                 if (isAuthError(response.status, errorText) && !authRefreshed) {
                     authRefreshed = true;
                     await this.options.refresh();

@@ -72,7 +72,7 @@ test('actual patched CA messages preserve model efforts and real assistant reaso
     const messagesPath = join(app, 'node_modules/dsh-providers-hub/lib/openai-gateway/messages.js');
     writeFileSync(messagesPath, readFileSync(messagesPath, 'utf8').replaceAll(/\r?\n/g, '\r\n'));
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 6);
+    assert.equal(patched.version, 7);
     assert.equal(patchLibrary(app).patched, 0,
       'CRLF patch must be idempotent');
     const messages = await import(pathToFileURL(
@@ -156,11 +156,15 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'wb-ca-adapter-routing-'));
   const app = join(directory, 'app');
+  // This scenario covers affinity and rotation semantics, not the upstream
+  // per-account window, which has its own test below.
+  const previousLimit = process.env.WB_CA_ACCOUNT_WINDOW_LIMIT;
+  process.env.WB_CA_ACCOUNT_WINDOW_LIMIT = '1000';
   try {
     // A private copy prevents tests from modifying an installed application.
     cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
     const patched = patchLibrary(app);
-    assert.equal(patched.version, 6);
+    assert.equal(patched.version, 7);
     assert.equal(patchLibrary(app).patched, 0, 'the runtime patch must remain idempotent');
     const load = (name) => import(pathToFileURL(join(patched.library, name)).href);
     const [{CodeArtsAdapter}, {AccountPool}, {withRouting, routingSnapshot}] = await Promise.all([
@@ -326,6 +330,8 @@ test('actual patched CA adapter isolates concurrent tasks and preserves conversa
       'the conversation must remain bound to the account that recovered it');
     assert.equal(active(), 0);
   } finally {
+    if (previousLimit === undefined) delete process.env.WB_CA_ACCOUNT_WINDOW_LIMIT;
+    else process.env.WB_CA_ACCOUNT_WINDOW_LIMIT = previousLimit;
     rmSync(directory, {recursive: true, force: true});
   }
 });
@@ -421,6 +427,88 @@ test('a dead refresh token and an upstream 502 move the request to another accou
       'an upstream 502 must retry on the next account instead of surfacing to the client');
     assert.notEqual(attempts[0], attempts[1],
       'the retry after 502 must use a different account');
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('an upstream TM.00001041 limit moves the request to an account with room without the fixed queue sleep', {
+  skip: !testApp && 'set WB_CA_TEST_APP to a complete installed codearts2api v0.1.12 app',
+  timeout: 30_000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'wb-ca-queue-failover-'));
+  const app = join(directory, 'app');
+  try {
+    cpSync(testApp, app, {recursive: true, verbatimSymlinks: true});
+    assert.equal(patchLibrary(app).version, 7);
+    assert.equal(patchLibrary(app).patched, 0, 'the queue rotation patch must remain idempotent');
+    const load = (name) => import(pathToFileURL(join(app, 'node_modules/dsh-providers-hub/lib', name)).href);
+    const [{CodeArtsAdapter}, {AccountPool}, {withRouting, routingSnapshot}] = await Promise.all([
+      load('llm-adapter.js'), load('account-pool.js'), load('wb-account-scope.mjs'),
+    ]);
+    const rows = ['a', 'b', 'c'].map((name) => ({
+      id: 'codearts-' + name, provider: 'codearts', enabled: true, credentialRef: 'fixture_' + name,
+    }));
+    const pool = Object.create(AccountPool.prototype);
+    pool.readAccounts = () => rows;
+    pool.ctx = {
+      credentials: {resolve: async (ref) => ({value: JSON.stringify(fakeCredential(ref))})},
+      logger: {info() {}, warn() {}},
+    };
+    const identities = new Map();
+    for (const row of rows) {
+      const credential = await pool.resolveCredentialByRef(row.credentialRef);
+      identities.set(credential.access_key_id, row.id);
+    }
+    const posts = [];
+    let full = new Set(['codearts-a']);
+    const adapter = new CodeArtsAdapter({
+      accountPool: pool,
+      resolveCredential: async () => (await pool.getAvailableAccount('codearts', ''))?.credential,
+      refresh: async () => {},
+      fetchImpl: async (url, init) => {
+        if (init.method === 'GET') return Response.json({status: 'working', queue_position: 0});
+        const account = identities.get(signingIdentity(new Headers(init.headers)));
+        posts.push(account);
+        if (full.has(account)) {
+          return Response.json({error_code: 'TM.00001041',
+            error_msg: '并发会话数已达上限(3个)，请关闭部分会话后重试。'}, {status: 400});
+        }
+        return success();
+      },
+    });
+    const namespace = hash('fixture-queue-failover');
+    const run = (session) => withRouting({
+      accounts: null,
+      routing: {v: 1, namespace, session: hash(session)},
+    }, () => collect(adapter, {
+      provider: 'codearts', model: 'routing-fixture', maxTokens: 16, tools: [],
+      messages: [{role: 'user', content: [{type: 'text', text: 'fixture prompt'}]}],
+      signal: new AbortController().signal,
+    }));
+
+    const started = Date.now();
+    const chunks = await run('saturated-conversation');
+    assert.ok(Date.now() - started < 5_000, 'a saturated account must not cost the 10 s queue interval');
+    assert.equal(chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join(''), 'OK');
+    assert.deepEqual(posts, ['codearts-a', 'codearts-b']);
+    assert.ok(routingSnapshot(pool).saturated['codearts-a'] > Date.now());
+    assert.equal(routingSnapshot(pool).window['codearts-a'], undefined,
+      'the rejected attempt must not occupy a local window slot');
+
+    posts.length = 0;
+    await run('another-conversation');
+    assert.deepEqual(posts, ['codearts-c'], 'new work skips the saturated account');
+    posts.length = 0;
+    await run('saturated-conversation');
+    assert.deepEqual(posts, ['codearts-b'], 'the conversation follows the account that admitted it');
+
+    full = new Set(['codearts-b', 'codearts-c']);
+    posts.length = 0;
+    const second = Date.now();
+    await run('saturated-conversation');
+    assert.ok(Date.now() - second < 15_000);
+    assert.equal(posts.at(-1), 'codearts-a', 'the request ends on the account that frees first');
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }

@@ -219,10 +219,65 @@ export function patchLibrary(app) {
         + "                    throw new LlmError('codearts: all available accounts failed authentication after credential refresh', 'AUTH', { status: response.status });\n"
         + '                }\n',
         'adapter auth account rotation');
+      result = replaceOnce(result,
+        '        let queueAttempts = 0;\n',
+        '        let queueAttempts = 0;\n'
+        + '        let wbQueueSwitches = 0;\n',
+        'adapter queue switch counter');
+      result = replaceOnce(result,
+        '            queueAttempts += 1;\n'
+        + '            if (queueAttempts > QUEUE_MAX_ATTEMPTS) {\n'
+        + "                throw new LlmError('codearts: queue wait timed out after 30 minutes', 'QUEUE');\n"
+        + '            }\n'
+        + '            if (options.signal?.aborted)\n'
+        + "                throw new LlmError('codearts: request aborted while waiting in queue', 'QUEUE');\n"
+        + '            const status = await this.queryQueueStatus(credential, options.model, options.signal);\n'
+        + "            if (status?.status === 'error' || status?.status === 'queue_full') {\n"
+        + "                throw new LlmError(`codearts: ${status.message || `queue status: ${status.status}`}`, 'QUEUE');\n"
+        + '            }\n'
+        + '            await delay(QUEUE_RETRY_DELAY_MS, options.signal);\n',
+        '            // TM.00001041: this account already admitted its three requests for the\n'
+        + '            // current upstream window. Another account usually has room and the\n'
+        + '            // prompt cache is shared across accounts, so move now instead of\n'
+        + '            // sleeping a fixed interval on the saturated account.\n'
+        + '            let wbQueueDelayMs = QUEUE_RETRY_DELAY_MS;\n'
+        + '            if (this.options.accountPool && currentAccountId && wbQueueSwitches < 48) {\n'
+        + '                if (options.signal?.aborted)\n'
+        + "                    throw new LlmError('codearts: request aborted while waiting in queue', 'QUEUE');\n"
+        + '                wbQueueSwitches += 1;\n'
+        + '                wbMarkRoutingAccountSaturated(this.options.accountPool, currentAccountId);\n'
+        + "                const wbNext = await this.options.accountPool.getAvailableAccount('codearts', options.model, new Set());\n"
+        + '                if (wbNext?.credential) {\n'
+        + '                    const wbWaitMs = wbRoutingWaitMs(this.options.accountPool, wbNext.entry.id);\n'
+        + '                    if (wbNext.entry.id !== currentAccountId) {\n'
+        + '                        credential = wbNext.credential;\n'
+        + '                        currentAccountId = wbNext.entry.id;\n'
+        + '                        rateLimitTried.add(currentAccountId);\n'
+        + '                        authRefreshed = false;\n'
+        + '                        if (wbWaitMs === 0)\n'
+        + '                            continue;\n'
+        + '                    }\n'
+        + '                    wbQueueDelayMs = Math.min(QUEUE_RETRY_DELAY_MS, Math.max(1_000, wbWaitMs));\n'
+        + '                }\n'
+        + '            }\n'
+        + '            queueAttempts += 1;\n'
+        + '            if (queueAttempts > QUEUE_MAX_ATTEMPTS) {\n'
+        + "                throw new LlmError('codearts: queue wait timed out after 30 minutes', 'QUEUE');\n"
+        + '            }\n'
+        + '            if (options.signal?.aborted)\n'
+        + "                throw new LlmError('codearts: request aborted while waiting in queue', 'QUEUE');\n"
+        + '            const status = await this.queryQueueStatus(credential, options.model, options.signal);\n'
+        + "            if (status?.status === 'error' || status?.status === 'queue_full') {\n"
+        + "                throw new LlmError(`codearts: ${status.message || `queue status: ${status.status}`}`, 'QUEUE');\n"
+        + '            }\n'
+        + '            await delay(wbQueueDelayMs, options.signal);\n',
+        'adapter queue account rotation');
       const oldImport = "import {routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
       const newImport = "import {deferRoutingAccount as wbDeferRoutingAccount, routingIds as wbRoutingIds, startRouting as wbStartRouting} from './wb-account-scope.mjs';\n";
       if (result.includes(oldImport)) result = replaceOnce(result, oldImport, newImport, 'adapter routing import');
       result = importOnce(result, newImport);
+      result = importOnce(result,
+        "import {markRoutingAccountSaturated as wbMarkRoutingAccountSaturated, routingWaitMs as wbRoutingWaitMs} from './wb-account-scope.mjs';\n");
       return importOnce(result,
         "import {acquireCodeArtsCredential as wbAcquireCredential} from './wb-ca-credential.mjs';\n");
     }},
@@ -257,7 +312,7 @@ export function patchLibrary(app) {
   }
   for (const [path, content] of helpers) write(path, content);
   for (const target of staged) if (target.result !== target.original) write(target.path, target.result);
-  return {version: 6, patched: staged.filter((target) => target.result !== target.original).length, library};
+  return {version: 7, patched: staged.filter((target) => target.result !== target.original).length, library};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

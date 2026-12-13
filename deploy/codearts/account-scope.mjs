@@ -10,8 +10,31 @@ const pools = new WeakMap();
 export const routingTtlMs = 30 * 60 * 1000;
 export const authCooldownTtlMs = 60 * 1000;
 export const credentialCooldownTtlMs = 60 * 1000;
+// CodeArts admits at most three chat requests per account in a sliding window
+// of roughly one minute (TM.00001041, measured 2026-12-14: a slot frees about
+// 60-65 s after the request that took it started, whether or not that request
+// already finished, and regardless of Session-Id). Rejected attempts do not
+// take a slot. Requests above that rate otherwise sit in the official queue
+// loop, so the router spreads them over accounts that still have room.
+export const defaultWindowMs = 65 * 1000;
+export const defaultWindowCapacity = 3;
+const minSaturationMs = 2_000;
+const unknownSaturationMs = 20_000;
 const maxBindings = 10_000;
 const maxCursors = 1_000;
+
+function positiveEnv(name, fallback) {
+  const value = Number.parseInt(process.env[name] ?? '', 10);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+export function windowMs() {
+  return positiveEnv('WB_CA_ACCOUNT_WINDOW_MS', defaultWindowMs);
+}
+
+export function windowCapacity() {
+  return positiveEnv('WB_CA_ACCOUNT_WINDOW_LIMIT', defaultWindowCapacity);
+}
 
 function digest(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -122,7 +145,8 @@ export function startRouting(modelId) {
 function poolState(pool) {
   let state = pools.get(pool);
   if (!state) {
-    state = {bindings: new Map(), cursors: new Map(), inflight: new Map(), cooldowns: new Map()};
+    state = {bindings: new Map(), cursors: new Map(), inflight: new Map(), cooldowns: new Map(),
+      starts: new Map(), saturated: new Map()};
     pools.set(pool, state);
   }
   return state;
@@ -131,6 +155,12 @@ function poolState(pool) {
 function prune(state, now) {
   for (const [key, binding] of state.bindings) if (binding.until <= now) state.bindings.delete(key);
   for (const [id, until] of state.cooldowns) if (until <= now) state.cooldowns.delete(id);
+  for (const [id, until] of state.saturated) if (until <= now) state.saturated.delete(id);
+  const window = windowMs();
+  for (const [id, list] of state.starts) {
+    while (list.length && list[0] <= now - window) list.shift();
+    if (!list.length) state.starts.delete(id);
+  }
   while (state.bindings.size > maxBindings) state.bindings.delete(state.bindings.keys().next().value);
   while (state.cursors.size > maxCursors) state.cursors.delete(state.cursors.keys().next().value);
 }
@@ -146,7 +176,79 @@ export function routingSnapshot(pool) {
   const state = poolState(pool);
   prune(state, Date.now());
   return {bindings: state.bindings.size, inflight: Object.fromEntries(state.inflight),
-    cursors: state.cursors.size, cooldowns: Object.fromEntries(state.cooldowns)};
+    cursors: state.cursors.size, cooldowns: Object.fromEntries(state.cooldowns),
+    window: Object.fromEntries([...state.starts].map(([id, list]) => [id, list.length])),
+    saturated: Object.fromEntries(state.saturated)};
+}
+
+function windowLoad(state, id) {
+  return state.starts.get(id)?.length || 0;
+}
+
+// Earliest time at which the account is expected to admit another request.
+// `ignoreAt` leaves out one start (the caller's own tentative slot).
+function freeAt(state, id, now, ignoreAt) {
+  let at = state.saturated.get(id) || 0;
+  let list = state.starts.get(id);
+  if (list && ignoreAt !== undefined) {
+    const index = list.indexOf(ignoreAt);
+    if (index >= 0) list = list.filter((_, position) => position !== index);
+  }
+  const capacity = windowCapacity();
+  if (list && list.length >= capacity) at = Math.max(at, list[list.length - capacity] + windowMs());
+  return at > now ? at : 0;
+}
+
+function recordStart(state, id, now) {
+  const list = state.starts.get(id) || [];
+  list.push(now);
+  state.starts.set(id, list);
+  return now;
+}
+
+function dropStart(state, id, at) {
+  const list = state.starts.get(id);
+  const index = list ? list.indexOf(at) : -1;
+  if (index >= 0) list.splice(index, 1);
+  if (list && !list.length) state.starts.delete(id);
+}
+
+// The upstream rejected a request on this account with its concurrency/queue
+// signal. Keep the account out of selection until a slot is expected to free:
+// the oldest locally known start leaves the window then. Requests sent by other
+// clients are invisible here, so without a full local window use a short probe.
+export function markRoutingAccountSaturated(pool, accountId) {
+  if (typeof accountId !== 'string' || accountId.length === 0) return 0;
+  const state = poolState(pool);
+  const now = Date.now();
+  prune(state, now);
+  // The rejected attempt did not take an upstream slot; forget its start.
+  const scope = scopes.getStore();
+  if (scope?.lastStart?.state === state && scope.lastStart.id === accountId) {
+    dropStart(state, accountId, scope.lastStart.at);
+    scope.lastStart = null;
+  }
+  const list = state.starts.get(accountId) || [];
+  const capacity = windowCapacity();
+  let until = list.length >= capacity ? list[list.length - capacity] + windowMs()
+    : now + unknownSaturationMs;
+  until = Math.min(Math.max(until, now + minSaturationMs), now + windowMs());
+  state.saturated.set(accountId, Math.max(state.saturated.get(accountId) || 0, until));
+  return until - now;
+}
+
+// Milliseconds until the account is expected to admit a request (0 = now).
+// The calling request's own reservation on that account is not counted.
+export function routingWaitMs(pool, accountId) {
+  if (typeof accountId !== 'string' || accountId.length === 0) return 0;
+  const state = poolState(pool);
+  const now = Date.now();
+  prune(state, now);
+  const scope = scopes.getStore();
+  const own = scope?.lastStart?.state === state && scope.lastStart.id === accountId
+    ? scope.lastStart.at : undefined;
+  const at = freeAt(state, accountId, now, own);
+  return at ? at - now : 0;
 }
 
 export function deferRoutingAccount(pool, accountId, ttlMs = authCooldownTtlMs) {
@@ -199,15 +301,28 @@ async function choose(pool, scope, modelId, excludeIds) {
       return null;
     }
     const binding = bindingKey && state.bindings.get(bindingKey);
-    let entry = binding && candidates.find((candidate) => candidate.id === binding.id);
-    const reason = entry ? 'sticky' : 'round-robin';
+    const bound = binding && candidates.find((candidate) => candidate.id === binding.id);
+    // The prompt cache is shared across accounts (measured: a prefix cached on
+    // one account hits on another), so stickiness only matters while the bound
+    // account still has room in its upstream window.
+    let entry = bound && !freeAt(state, bound.id, now) ? bound : undefined;
+    let reason = entry ? 'sticky' : bound ? 'spill' : 'round-robin';
     if (!entry) {
-      if (bindingKey) state.bindings.delete(bindingKey);
       const lastId = state.cursors.get(cursorKey);
       const position = candidates.findIndex((candidate) => candidate.id === lastId);
-      entry = candidates[(position + 1) % candidates.length];
-      state.cursors.delete(cursorKey);
-      state.cursors.set(cursorKey, entry.id);
+      const ordered = candidates.map((_, index) => candidates[(position + 1 + index) % candidates.length]);
+      entry = ordered.find((candidate) => !freeAt(state, candidate.id, now));
+      if (!entry) {
+        // Every candidate is at its upstream limit: take the one expected to
+        // free first; the adapter waits for it instead of a blind interval.
+        reason = 'saturated';
+        entry = ordered.reduce((best, candidate) =>
+          freeAt(state, candidate.id, now) < freeAt(state, best.id, now) ? candidate : best);
+      }
+      if (!bound || entry.id !== bound.id) {
+        state.cursors.delete(cursorKey);
+        state.cursors.set(cursorKey, entry.id);
+      }
     }
     // Publish the tentative binding and reserve before the first await, so two
     // new sessions cannot both observe the old cursor during credential lookup.
@@ -215,11 +330,15 @@ async function choose(pool, scope, modelId, excludeIds) {
     state.inflight.set(entry.id, (state.inflight.get(entry.id) || 0) + 1);
     const reservation = {state, id: entry.id};
     scope.reservation = reservation;
+    // Count the request in the account window at reservation time, so new
+    // requests racing through credential lookup see each other's slots.
+    const startedAt = recordStart(state, entry.id, Date.now());
     let selected;
     try {
       selected = await pool.resolveFirstCredential('codearts', [entry]);
     } catch (error) {
       release(scope);
+      dropStart(state, entry.id, startedAt);
       if (bindingKey && state.bindings.get(bindingKey)?.id === entry.id) state.bindings.delete(bindingKey);
       // A broken credential is an account-level failure. Cooling this entry and
       // trying the next candidate keeps one dead login from failing the whole
@@ -229,16 +348,22 @@ async function choose(pool, scope, modelId, excludeIds) {
       state.cooldowns.set(entry.id, Date.now() + credentialCooldownTtlMs);
       continue;
     }
-    if (scope.done || scope.reservation !== reservation) return null;
+    if (scope.done || scope.reservation !== reservation) {
+      dropStart(state, entry.id, startedAt);
+      return null;
+    }
     // Account policy can change while an asynchronous credential is resolved.
     const stillAllowed = pool.candidateAccounts('codearts', modelId, excluded)
       .filter(scopeAllows).some((candidate) => candidate.id === entry.id);
     if (selected?.entry.id === entry.id && stillAllowed) {
-      bind(state, bindingKey, entry.id, Date.now());
-      pool.ctx?.logger?.info?.(`[wb-ca-routing] request=${scope.ids.sessionId} key=${scope.routing.namespace.slice(0, 12)} session=${scope.ids.chatId} account=${digest(entry.id).slice(0, 12)} reason=${reason} inflight=${state.inflight.get(entry.id) || 0}`);
+      const dispatchAt = Date.now();
+      bind(state, bindingKey, entry.id, dispatchAt);
+      scope.lastStart = {state, id: entry.id, at: startedAt};
+      pool.ctx?.logger?.info?.(`[wb-ca-routing] request=${scope.ids.sessionId} key=${scope.routing.namespace.slice(0, 12)} session=${scope.ids.chatId} account=${digest(entry.id).slice(0, 12)} reason=${reason} inflight=${state.inflight.get(entry.id) || 0} window=${windowLoad(state, entry.id)}/${windowCapacity()}`);
       return selected;
     }
     release(scope);
+    dropStart(state, entry.id, startedAt);
     if (bindingKey && state.bindings.get(bindingKey)?.id === entry.id) state.bindings.delete(bindingKey);
     excluded.add(entry.id);
   }

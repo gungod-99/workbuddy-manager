@@ -9,6 +9,11 @@ import re
 
 MAX_EVENT_BYTES = 1 << 20
 EMPTY_RESPONSE_MESSAGE = 'CA upstream stream ended without any model output'
+# The client went away before the stream finished (Codex stop, closed tab,
+# client-side timeout). That is not an upstream failure, so it is logged with
+# nginx's "client closed request" status rather than as a 502.
+CLIENT_DISCONNECTED = 'client disconnected'
+CLIENT_CLOSED_STATUS = 499
 _EVENT_END = re.compile(rb'\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r')
 
 
@@ -182,6 +187,8 @@ class InferenceStream:
 
     def effective_status(self, http_status: int, error: str | None = None,
                          empty_is_error: bool = False) -> int:
+        if http_status < 400 and error == CLIENT_DISCONNECTED and self.error_text is None:
+            return CLIENT_CLOSED_STATUS
         failure, _ = self.failure(empty_is_error)
         return 502 if http_status < 400 and (failure or error) else http_status
 

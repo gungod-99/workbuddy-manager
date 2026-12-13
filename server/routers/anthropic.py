@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import codecs
 import json
 import logging
@@ -1283,7 +1284,7 @@ async def messages(request: Request):
         try:
             async for chunk in resp.aiter_bytes():
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = inference_stream.CLIENT_DISCONNECTED
                     abort = True
                     break
                 observation.feed(chunk)
@@ -1427,6 +1428,12 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            # Client disconnects cancel or close the body generator; record them
+            # as client closures instead of empty-output upstream failures.
+            error_text = error_text or inference_stream.CLIENT_DISCONNECTED
+            observation.aborted = True
+            raise
         except Exception as exc:
             error_text = err_text(exc)
             raise

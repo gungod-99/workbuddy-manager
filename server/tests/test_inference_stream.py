@@ -176,3 +176,19 @@ def test_guard_preserves_oversize_event_bytes_without_an_unfounded_empty_error()
         assert observed.failure(empty_is_error=True) == (None, None)
 
     asyncio.run(check())
+
+
+def test_client_disconnect_is_a_client_closure_unless_upstream_already_failed():
+    from server.services.inference_stream import CLIENT_CLOSED_STATUS, CLIENT_DISCONNECTED
+
+    waiting = InferenceStream()
+    waiting.feed(b': keep-alive\n\n')
+    waiting.aborted = True
+    waiting.finish()
+    assert waiting.effective_status(200, CLIENT_DISCONNECTED, empty_is_error=True) == CLIENT_CLOSED_STATUS == 499
+
+    failed = InferenceStream()
+    failed.feed(frame({'error': {'code': PROVIDER_CODE, 'message': PROVIDER_MESSAGE}}))
+    failed.finish()
+    assert failed.effective_status(200, CLIENT_DISCONNECTED) == 502
+    assert InferenceStream().effective_status(429, CLIENT_DISCONNECTED) == 429

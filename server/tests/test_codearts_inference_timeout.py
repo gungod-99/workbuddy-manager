@@ -306,3 +306,59 @@ def test_zero_stream_idle_timeout_disables_watchdog_for_both_platforms(
     assert not log['error']
     assert log['first_frame_ms'] == 725000
     assert log['first_token_ms'] == 726000
+
+
+@pytest.mark.parametrize('route', STREAM_ROUTES)
+def test_ca_client_disconnect_is_logged_as_client_closure_not_upstream_502(
+        context, monkeypatch, route):
+    """Codex stopping a turn while CA is still waiting must not look like a 502."""
+    from starlette.requests import Request
+
+    async def gone(self):
+        return True
+
+    monkeypatch.setattr(Request, 'is_disconnected', gone)
+    heartbeats = [(at, b': keep-alive\n\n') for at in range(0, 46, 15)]
+    _, log, stream = _timed_stream(context, monkeypatch, route, 'ca',
+                                   heartbeats + _successful_tail(50))
+    assert log['status'] == 499
+    assert log['error'] == 'client disconnected'
+    assert log['first_token_ms'] is None
+    assert stream.delivered == 1
+
+
+@pytest.mark.parametrize('route', STREAM_ROUTES)
+def test_ca_cancelled_stream_before_first_token_logs_499_not_502(
+        context, monkeypatch, route):
+    """If the ASGI server cancels the body generator on client disconnect while
+    awaiting upstream bytes, record 499 client disconnected instead of 502."""
+    class CancelledStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b': keep-alive\n\n'
+            raise asyncio.CancelledError()
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = CancelledStream()
+
+    def reply(request):
+        response = capability_response(request)
+        if response is not None:
+            return response
+        return httpx.Response(200, stream=stream,
+                              headers={'content-type': 'text/event-stream'})
+
+    monkeypatch.setattr(config, 'http_client', lambda *a, **kw:
+                        httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False))
+    key = create(context['client'], 'ca')
+    context['client'].post(route, json=request_body('codearts/model-a', route, stream=True),
+                           headers={'Authorization': 'Bearer ' + key['key']})
+    assert stream.closed
+    log = db.query_one('SELECT * FROM request_logs WHERE key_id=? ORDER BY id DESC LIMIT 1',
+                       (key['id'],))
+    assert log['status'] == 499
+    assert log['error'] == 'client disconnected'
+    assert log['first_token_ms'] is None

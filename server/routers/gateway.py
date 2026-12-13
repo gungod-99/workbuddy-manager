@@ -1751,7 +1751,7 @@ async def _chat(request: Request, upstream_path: str):
                 # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
                 # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = inference_stream.CLIENT_DISCONNECTED
                     observation.aborted = True
                     break
                 saw_content = observation.feed(chunk)
@@ -1790,6 +1790,13 @@ async def _chat(request: Request, upstream_path: str):
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            # Starlette cancels or closes the body generator when the client
+            # disconnects; without this the finally block would log an
+            # in-progress CA stream as an empty-output 502.
+            error_text = error_text or inference_stream.CLIENT_DISCONNECTED
+            observation.aborted = True
+            raise
         except Exception as exc:
             error_text = err_text(exc)
             raise
