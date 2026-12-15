@@ -144,6 +144,7 @@ export function AddAccountDialog({
   useEffect(() => {if (open) setWbGroupId(defaultWbGroupId);}, [open, defaultWbGroupId]);
   useEffect(() => {setGroupConfirmed(false);}, [open, targetUid]);
   const [proxyRoutes, setProxyRoutes] = useState<string[]>([]);
+  const [globalEgressActive, setGlobalEgressActive] = useState(false);
   const [routesReady, setRoutesReady] = useState(false);
   const [routeError, setRouteError] = useState('');
   const [authUrl, setAuthUrl] = useState('');
@@ -194,20 +195,23 @@ export function AddAccountDialog({
     accountApi.proxies().then((data) => {
       if (!active) return;
       setProxyRoutes(data.routes);
-      setProxy(targetUid ? (targetProxy ?? '') : (data.default || undefined));
+      const unified = Boolean(data.global_egress_active);
+      setGlobalEgressActive(unified);
+      setProxy(realm === 'global' && unified ? '' : targetUid ? (targetProxy ?? '') : (data.default || undefined));
       routeOwnerRef.current = targetUid || 'new';
       setRoutesReady(true);
     }).catch((error) => {
       if (!active) return;
       setRouteError(errText(error));
       setProxyRoutes([]);
+      setGlobalEgressActive(false);
       // Keep an existing binding; a failed route lookup must not change its egress.
       setProxy(targetUid ? (targetProxy ?? '') : undefined);
       routeOwnerRef.current = targetUid || 'new';
       setRoutesReady(true);
     });
     return () => { active = false; };
-  }, [open, targetUid, targetProxy]);
+  }, [open, targetUid, targetProxy, realm]);
 
   const start = useCallback(async () => {
     if (!targetUid && hasWbGroups && !wbGroupsReady) {
@@ -416,6 +420,12 @@ export function AddAccountDialog({
             <p className="text-[11px] leading-4 text-muted-foreground">{t('wb.groups.addHint')}</p>
           </div>}
           {/* Choose the account's egress before requesting an authorization code. */}
+          {realm === 'global' && globalEgressActive ? (
+            <div className="w-full rounded-2xl border border-border/60 bg-muted/50 px-3.5 py-2.5 text-[11px] leading-4 text-muted-foreground">
+              <div className="font-medium text-foreground">国际版统一订阅出口（自动故障转移）</div>
+              <div className="mt-1">已启用国际版整域出口，无需按账号单独选择线路。可在「设置 → 代理」切换节点或故障转移地区。</div>
+            </div>
+          ) : (
             <div className="w-full space-y-1.5">
               <div className="text-[11px] font-medium">{t('accounts.proxyLine')}</div>
               <Select value={proxy === undefined ? '' : proxy === '__direct__' ? '__direct__'
@@ -442,6 +452,7 @@ export function AddAccountDialog({
                 </p>
               )}
             </div>
+          )}
           {/* 国际版必须先完成地区注册，否则聊天报 14017。
               放在二维码之前：地区一变就要重新申请授权码，先选好再扫省得白扫。 */}
           {realm === 'global' && (

@@ -21,6 +21,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from .. import config, db, security
 from ..iputil import client_ip
 from ..services import proxyroutes as routesvc
+from ..services import wb_global_proxy as global_proxy_svc
 from . import accounts as accounts_router
 
 router = APIRouter(prefix='/api', tags=['proxies'])
@@ -299,3 +300,59 @@ async def probe_global_proxy(user: dict = Depends(security.require_session_admin
     if not effective:
         return {'ok': False, 'error': '当前没有配置出口代理（面板直连）', 'ms': 0}
     return await routesvc.probe_url(effective)
+
+
+# ── WB 国际版统一订阅出口 + 按地区自动故障转移 ─────────────────────────────
+
+def _wrap_global(exc: global_proxy_svc.GlobalProxyError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@router.get('/wb-global-proxy')
+async def get_wb_global_proxy(user: dict = Depends(security.require_session_admin)) -> dict:
+    return await global_proxy_svc.get_public_status()
+
+
+@router.put('/wb-global-proxy')
+async def save_wb_global_proxy(request: Request, body: dict = Body(...),
+                               user: dict = Depends(security.require_session_admin)) -> dict:
+    try:
+        status = await global_proxy_svc.update_settings(body)
+    except global_proxy_svc.GlobalProxyError as exc:
+        raise _wrap_global(exc) from exc
+    regions = '全部地区' if not status['failover_regions'] else ','.join(status['failover_regions'])
+    security.audit(
+        user, 'update_wb_global_proxy', '',
+        f"enabled={status['enabled']}；mode={status['mode']}；node={status['selected_node'] or 'auto'}；"
+        f"regions={regions}；failover={status['failover_enabled']}；来源 {client_ip(request)}",
+    )
+    return status
+
+
+@router.post('/wb-global-proxy/sync')
+async def sync_wb_global_proxy(request: Request, body: dict = Body(default={}),
+                               user: dict = Depends(security.require_session_admin)) -> dict:
+    raw_url = body.get('subscription_url') if isinstance(body, dict) else None
+    url = str(raw_url).strip() if isinstance(raw_url, str) and raw_url.strip() and global_proxy_svc.URL_MASK not in raw_url else None
+    try:
+        status = await global_proxy_svc.sync_subscription(url)
+    except global_proxy_svc.GlobalProxyError as exc:
+        raise _wrap_global(exc) from exc
+    security.audit(
+        user, 'sync_wb_global_proxy', '',
+        f"同步 {status['node_count']} 个节点；来源 {client_ip(request)}",
+    )
+    return status
+
+
+@router.post('/wb-global-proxy/probe')
+async def probe_wb_global_proxy(body: dict = Body(default={}),
+                                user: dict = Depends(security.require_session_admin)) -> dict:
+    names = body.get('nodes') if isinstance(body, dict) and isinstance(body.get('nodes'), list) else None
+    await global_proxy_svc.probe_nodes([str(n) for n in names] if names else None)
+    return await global_proxy_svc.get_public_status()
+
+
+@router.post('/wb-global-proxy/failover-check')
+async def trigger_wb_global_failover(user: dict = Depends(security.require_session_admin)) -> dict:
+    return await global_proxy_svc.check_and_failover(force=True)

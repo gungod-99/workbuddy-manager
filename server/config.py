@@ -517,9 +517,43 @@ def _render_for(auth: dict, url: str) -> str:
 DIRECT_ROUTE = '__direct__'
 
 
+def wb_global_proxy_url() -> str:
+    """国际版（global realm）整域统一出口地址，读自上游 config.json 的 global.proxy。"""
+    try:
+        cfg = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001
+        return ''
+    if not isinstance(cfg, dict):
+        return ''
+    global_sec = cfg.get('global')
+    if not isinstance(global_sec, dict):
+        return ''
+    return str(global_sec.get('proxy') or '').strip()
+
+
+def is_global_auth(auth: dict | None) -> bool:
+    """判断账号/登录上下文是否属于 WB 国际版（global realm）。"""
+    if not isinstance(auth, dict):
+        return False
+    if str(auth.get('realm') or '').strip().lower() == 'global':
+        return True
+    domain = str(auth.get('domain') or '').strip().lower()
+    if not domain:
+        inner = auth.get('auth')
+        if isinstance(inner, dict):
+            if str(inner.get('realm') or '').strip().lower() == 'global':
+                return True
+            domain = str(inner.get('domain') or '').strip().lower()
+    if domain.startswith(('http://', 'https://')):
+        domain = urlparse(domain).hostname or ''
+    return domain == 'workbuddy.ai' or domain.endswith('.workbuddy.ai')
+
+
 def resolve_account_proxy(auth: dict) -> str | None:
     """这个账号这次该走哪条线路。顺序（与参考项目的语义一致）：
 
+      0. **WB 国际版整域统一出口**（`config.json` 的 `global.proxy`）—— 配置非空时，
+         所有 global 账号统一走此出口，不再按单个账号绑定线路。
       1. **账号绑定的线路**（「指定代理」）—— 存在就必须可用：线路被删或地址非法时
          抛错，而不是悄悄换出口（出口被换掉在风控里是特征变化）；
          绑定的线路被**停用**同样报错，让用户明确知道「这条线暂停了」。
@@ -527,6 +561,11 @@ def resolve_account_proxy(auth: dict) -> str | None:
       3. **全局上游代理**（开启且配了地址）。
       4. 直连。
     """
+    if is_global_auth(auth):
+        global_realm_proxy = wb_global_proxy_url()
+        if global_realm_proxy:
+            _validate_route('国际版统一出口', global_realm_proxy)
+            return global_realm_proxy
     bound = str(auth.get('proxy') or '').strip()
     if bound:
         if bound == DIRECT_ROUTE:

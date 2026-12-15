@@ -500,6 +500,59 @@ export interface ProxySettings {
   global_proxy_enabled: boolean;
 }
 
+export interface WbGlobalProxyNode {
+  name: string;
+  type: string;
+  region: string;
+  region_label: string;
+  in_failover_pool: boolean;
+  delay_ms: number | null;
+  alive: boolean | null;
+  checked_at: number | null;
+}
+
+export interface WbGlobalProxyRegion {
+  code: string;
+  label: string;
+  count: number;
+}
+
+export interface WbGlobalProxyStatus {
+  enabled: boolean;
+  active_egress: string;
+  subscription_configured: boolean;
+  subscription_url: string;
+  socks_port: number;
+  api_port: number;
+  mode: 'auto' | 'manual';
+  selected_node: string;
+  failover_enabled: boolean;
+  auto_failback: boolean;
+  failover_regions: string[];
+  region_fallback: boolean;
+  available_regions: WbGlobalProxyRegion[];
+  sync_interval_minutes: number;
+  probe_url: string;
+  last_sync_at: number;
+  last_sync_error: string;
+  sub_userinfo: {upload?: number; download?: number; total?: number; expire?: number};
+  node_count: number;
+  failover_pool_count: number;
+  skipped: Record<string, number>;
+  nodes: WbGlobalProxyNode[];
+  runtime: {
+    api_reachable: boolean;
+    active_node: string;
+    auto_now: string;
+    failover_active: boolean;
+    failover_from: string;
+    failover_to: string;
+    failover_at: number;
+    failover_reason: string;
+    last_check_at: number;
+  };
+}
+
 export interface ModelInfo {
   id: string;
   owned_by?: string;

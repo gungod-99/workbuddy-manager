@@ -522,7 +522,10 @@ def _reload_target(group: dict) -> dict | None:
 
 @router.get('/proxies')
 def available_proxies(user: dict = Depends(security.current_user)) -> dict:
-    return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    out: dict = {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    if config.wb_global_proxy_url():
+        out['global_egress_active'] = True
+    return out
 
 
 @router.put('/accounts/{filename}/proxy')
@@ -1040,15 +1043,19 @@ async def auth_start(
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc)) from exc
     try:
-        proxy_name = target['proxy'] if target is not None else config.DEFAULT_ACCOUNT_PROXY
-        if isinstance(body, dict) and 'proxy' in body:
-            if not isinstance(body['proxy'], str):
-                raise HTTPException(status_code=400, detail='proxy 必须是线路名或空字符串')
-            proxy_name = body['proxy'].strip()
-        try:
-            config.account_proxy({'proxy': proxy_name})
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if r == 'global' and config.wb_global_proxy_url():
+            # 国际版已启用整域统一出口，不再按单个账号绑定线路，也不校验历史残留线路名
+            proxy_name = ''
+        else:
+            proxy_name = target['proxy'] if target is not None else config.DEFAULT_ACCOUNT_PROXY
+            if isinstance(body, dict) and 'proxy' in body:
+                if not isinstance(body['proxy'], str):
+                    raise HTTPException(status_code=400, detail='proxy 必须是线路名或空字符串')
+                proxy_name = body['proxy'].strip()
+            try:
+                config.account_proxy({'realm': r, 'proxy': proxy_name})
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         out = await tencent.start_login(r, proxy_name) if proxy_name else await tencent.start_login(r)
         # 起后台轮询：前端是否被节流都不影响检测节奏（见文件上方说明）
         st = str(out.get('state') or '')

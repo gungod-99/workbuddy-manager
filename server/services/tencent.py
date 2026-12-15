@@ -206,7 +206,7 @@ async def start_login(realm: Realm = CN, proxy_name: str = '') -> dict:
     路由层把它转 502，界面就能显示「哪条线路连不上、该怎么办」，而不是英文 500。
     """
     try:
-        async with _account_http_client({'proxy': proxy_name}) as client:
+        async with _account_http_client({'realm': realm, 'proxy': proxy_name}) as client:
             resp = await client.post(
                 f'{chat_base(realm)}/v2/plugin/auth/state',
                 params={'platform': 'CLI'},
@@ -261,7 +261,7 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
     # 出站失败同样翻成可执行的中文（与 start_login 同一口径）：中途线路挂掉时，
     # 前端轮询此前会拿到英文 500，用户看不出是线路的问题。
     try:
-        async with _account_http_client({'proxy': proxy_name}) as client:
+        async with _account_http_client({'realm': realm, 'proxy': proxy_name}) as client:
             resp = await client.get(
                 f'{chat_base(realm)}/v2/plugin/auth/token',
                 params={'state': state},

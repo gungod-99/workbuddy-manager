@@ -26,6 +26,7 @@ import type {
   ProxyRoute,
   ProxyRouteList,
   ProxySettings,
+  WbGlobalProxyStatus,
   CreatedApiToken,
   CreatedRedPacket,
   CreditExpiry,
@@ -235,7 +236,7 @@ export interface AuthStartResult {
 }
 
 export const accountApi = {
-  proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
+  proxies: () => get<{routes: string[]; default: string; global_egress_active?: boolean}>('/api/proxies'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
    *  非默认分组返回 null（面板读不到那套实例的 config.json）。 */
   adminApiStatus: (upstreamId?: number | null) =>
@@ -907,6 +908,25 @@ export const proxyApi = {
                            global_proxy_enabled?: boolean}) =>
     put<ProxySettings>('/api/settings/proxy', body),
   probeGlobal: () => post<ProxyProbe>('/api/settings/proxy/probe', {}),
+  wbGlobal: () => get<WbGlobalProxyStatus>('/api/wb-global-proxy'),
+  saveWbGlobal: (body: {
+    enabled?: boolean;
+    subscription_url?: string;
+    mode?: 'auto' | 'manual';
+    selected_node?: string;
+    failover_enabled?: boolean;
+    auto_failback?: boolean;
+    failover_regions?: string[];
+    sync_interval_minutes?: number;
+    probe_url?: string;
+  }) => put<WbGlobalProxyStatus>('/api/wb-global-proxy', body),
+  syncWbGlobal: (subscription_url?: string) =>
+    post<WbGlobalProxyStatus>('/api/wb-global-proxy/sync',
+      subscription_url ? {subscription_url} : {}),
+  probeWbGlobal: (nodes?: string[]) =>
+    post<WbGlobalProxyStatus>('/api/wb-global-proxy/probe', nodes ? {nodes} : {}),
+  checkWbGlobalFailover: () =>
+    post<WbGlobalProxyStatus>('/api/wb-global-proxy/failover-check', {}),
 };
 
 export const settingsApi = {

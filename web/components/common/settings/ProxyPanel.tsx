@@ -23,6 +23,7 @@ import {notify} from '@/lib/toast';
 import type {ProxyProbe, ProxyRoute, ProxySettings, ProxyPool, RouteAccount} from '@/lib/types';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {EmptyState} from '@/components/common/layout/EmptyState';
+import {WbGlobalProxyCard} from '@/components/common/settings/WbGlobalProxyCard';
 import {Badge} from '@/components/ui/badge';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -308,6 +309,7 @@ export function ProxyPanel() {
 
   return (
     <div className="space-y-4">
+      <WbGlobalProxyCard />
       {showChatScopeWarn && (
         <div className="rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4 text-xs leading-5 text-amber-700 dark:text-amber-300">
           <div className="mb-1 flex items-center gap-1.5 font-medium">

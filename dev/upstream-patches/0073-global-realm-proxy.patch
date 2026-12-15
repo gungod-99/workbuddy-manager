@@ -1,0 +1,294 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index ba52136..f5d78d2 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -75,6 +75,10 @@ type Config struct {
+ 		// https://www.workbuddy.ai（D5，internal/upstream.defaultGlobalBase）。
+ 		ChatBase    string `json:"chat_base"`
+ 		BillingBase string `json:"billing_base"`
++		// Proxy 国际版（global realm）整域统一出口代理地址（http/https/socks5/socks5h）。
++		// 非空时，所有 global 账号的聊天、搜索、续期、查积分与模型目录探测统一走该出口，
++		// 不再按单个账号绑定线路；CN 账号不受影响。支持 5 秒热重载。
++		Proxy string `json:"proxy"`
+ 	} `json:"global"`
+ 
+ 	Upstream struct {
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 5058a76..908262d 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -86,6 +86,11 @@ func main() {
+ 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	// 账号级出口线路（issue #210）：面板绑在线路名上，这里把名字解析成地址。
+ 	upstream.ConfigureProxies(cfg.Proxies)
++	upstream.ConfigureGlobalProxy(cfg.Global.Proxy)
++	if upstream.GlobalProxyConfigured() {
++		log.Printf("国际版统一出口已启用（config.json global.proxy=%s）—— 所有 global 账号统一走该出口",
++			upstream.GlobalProxyMasked())
++	}
+ 	// 出站 HTTP/2（issue #392）：默认关闭，开启后由标准库按 ALPN 协商。
+ 	upstream.ConfigureHTTP2(cfg.Upstream.HTTP2)
+ 	if cfg.Upstream.HTTP2 {
+diff --git a/cmd/server/proxy_reload.go b/cmd/server/proxy_reload.go
+index 70612c4..17817e5 100644
+--- a/cmd/server/proxy_reload.go
++++ b/cmd/server/proxy_reload.go
+@@ -33,12 +33,16 @@ func reloadProxyConfig(path string) bool {
+ 		return false
+ 	}
+ 	upstream.ConfigureProxies(cfg.Proxies)
++	upstream.ConfigureGlobalProxy(cfg.Global.Proxy)
+ 	names := upstream.RouteNames()
+ 	if len(names) > 0 {
+ 		log.Printf("出口线路表已热重载：%d 条（%v）", len(names), names)
+ 	} else {
+ 		log.Printf("出口线路表已热重载：未配置线路（config.json 的 proxies 段）")
+ 	}
++	if upstream.GlobalProxyConfigured() {
++		log.Printf("国际版统一出口已热重载：%s", upstream.GlobalProxyMasked())
++	}
+ 	return true
+ }
+ 
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 1b11ca3..b017045 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -894,6 +894,24 @@ func (c *Client) chatHTTP() *http.Client {
+ // 绑了线路 → 换成按线路缓存的 Transport（连接池分开，出口不串）。
+ // 线路名未知 → 返回 error，**不静默直连**：静默直连等于「以为隔离了其实没有」。
+ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
++	// 国际版整域统一出口优先：启用 global.proxy 后，所有 global 账号统一经此出站，
++	// 不再依赖单个账号的 proxy 绑定，避免漏绑或单账号死链。
++	if c.globalOn(a) && GlobalProxyConfigured() {
++		tr, err := GlobalTransport()
++		if err != nil {
++			label := ""
++			if a != nil {
++				label = logfmt.Label(a.UID, a.Nickname) + " "
++			}
++			return nil, fmt.Errorf("账号 %s国际版出口不可用：%w", label, err)
++		}
++		if tr != nil {
++			if chat {
++				return &http.Client{Timeout: 0, Transport: tr}, nil
++			}
++			return &http.Client{Timeout: 120 * time.Second, Transport: tr}, nil
++		}
++	}
+ 	name := ""
+ 	if a != nil {
+ 		name = strings.TrimSpace(a.ProxyName)
+@@ -1834,7 +1852,11 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+ 	}
+ 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	httpClient, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, cerr
++	}
++	resp, err := httpClient.Do(req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1918,7 +1940,11 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	httpClient, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, cerr
++	}
++	resp, err := httpClient.Do(req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+index ca468f2..59fe0b8 100644
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -331,7 +331,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	httpClient, cerr := c.clientFor(a, false)
++	if cerr != nil {
++		return nil, nil, nil, nil, cerr
++	}
++	resp, err := httpClient.Do(req)
+ 	if err != nil {
+ 		return nil, nil, nil, nil, err
+ 	}
+diff --git a/internal/upstream/global_proxy_test.go b/internal/upstream/global_proxy_test.go
+new file mode 100644
+index 0000000..2039fb6
+--- /dev/null
++++ b/internal/upstream/global_proxy_test.go
+@@ -0,0 +1,76 @@
++package upstream
++
++import (
++	"net/http"
++	"net/url"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestGlobalProxyOverridesAccountRouteAndLeavesCNDirect(t *testing.T) {
++	t.Cleanup(func() {
++		ConfigureGlobalProxy("")
++		ConfigureProxies(nil)
++	})
++	ConfigureProxies(map[string]string{
++		"route-a": "socks5h://127.0.0.1:17890",
++	})
++	ConfigureGlobalProxy("socks5h://127.0.0.1:17892")
++
++	c := New()
++	c.GlobalEnabled = true
++
++	// Global account with no binding, with a named route, or with __direct__
++	// all route through global.proxy when configured.
++	for _, proxyName := range []string{"", "route-a", "missing-route", DirectRouteName} {
++		ga := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai", ProxyName: proxyName}
++		cl, err := c.clientFor(ga, true)
++		if err != nil {
++			t.Fatalf("global clientFor(proxy=%q) failed: %v", proxyName, err)
++		}
++		tr, ok := cl.Transport.(*http.Transport)
++		if !ok || tr.Proxy == nil {
++			t.Fatalf("expected *http.Transport with Proxy for global account (proxy=%q)", proxyName)
++		}
++		u, err := tr.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "www.workbuddy.ai"}})
++		if err != nil || u == nil || u.Scheme != "socks5" || u.Host != "127.0.0.1:17892" {
++			t.Fatalf("global account (proxy=%q) got proxy=%v err=%v, want socks5://127.0.0.1:17892", proxyName, u, err)
++		}
++	}
++
++	// CN accounts are completely unaffected by global.proxy.
++	cn := &auth.Auth{UID: "c1", Domain: "www.codebuddy.cn"}
++	cnClient, err := c.clientFor(cn, false)
++	if err != nil {
++		t.Fatalf("cn clientFor failed: %v", err)
++	}
++	if cnClient != c.HTTP {
++		t.Fatalf("cn unbound account should keep default HTTP client")
++	}
++
++	// Invalid global.proxy fails closed instead of leaking direct IP.
++	ConfigureGlobalProxy("ftp://bad-proxy:1234")
++	ga := &auth.Auth{UID: "g2", Domain: "www.workbuddy.ai"}
++	if _, err := c.clientFor(ga, false); err == nil {
++		t.Fatalf("invalid global.proxy must fail closed")
++	}
++	if _, _, _, _, err := c.globalModelsOnce(ga, "/v3/config"); err == nil {
++		t.Fatalf("globalModelsOnce must fail closed when global.proxy is invalid")
++	}
++	if _, err := c.fetchEnterpriseModels(ga); err == nil {
++		t.Fatalf("fetchEnterpriseModels must fail closed when global.proxy is invalid")
++	}
++	if _, err := c.fetchV3Models(ga); err == nil {
++		t.Fatalf("fetchV3Models must fail closed when global.proxy is invalid")
++	}
++}
++
++func TestGlobalProxyMaskedRedactsPassword(t *testing.T) {
++	t.Cleanup(func() { ConfigureGlobalProxy("") })
++	ConfigureGlobalProxy("http://user:s3cr3t@127.0.0.1:17892")
++	got := GlobalProxyMasked()
++	if got != "http://user:%2A%2A%2A@127.0.0.1:17892" && got != "http://user:***@127.0.0.1:17892" {
++		t.Fatalf("unexpected masked url: %q", got)
++	}
++}
+diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
+index 1315c1d..7dd5bd0 100644
+--- a/internal/upstream/transport.go
++++ b/internal/upstream/transport.go
+@@ -146,11 +146,80 @@ var directTransport = sync.OnceValue(func() *http.Transport {
+ // 线路表来自 `config.json` 的 `proxies` 段（线路名 → 代理地址）。线路名查不到时
+ // **明确报错、不静默直连** —— 静默直连会给出「以为隔离了其实没隔离」这个最坏结果。
+ var routes = struct {
+-	mu    sync.RWMutex
+-	table map[string]string
+-	cache map[string]*http.Transport
++	mu          sync.RWMutex
++	table       map[string]string
++	cache       map[string]*http.Transport
++	globalAddr  string
++	globalCache *http.Transport
+ }{table: map[string]string{}, cache: map[string]*http.Transport{}}
+ 
++// ConfigureGlobalProxy 设置国际版（global realm）整域统一出口地址；空串表示关闭。
++// 地址变更时会清空缓存的 Transport 以便立即切换连接池。
++func ConfigureGlobalProxy(addr string) {
++	v := strings.TrimSpace(addr)
++	routes.mu.Lock()
++	defer routes.mu.Unlock()
++	if routes.globalAddr != v {
++		if routes.globalCache != nil {
++			routes.globalCache.CloseIdleConnections()
++		}
++		routes.globalAddr = v
++		routes.globalCache = nil
++	}
++}
++
++// GlobalProxyConfigured 报告是否配置了国际版统一出口。
++func GlobalProxyConfigured() bool {
++	routes.mu.RLock()
++	defer routes.mu.RUnlock()
++	return routes.globalAddr != ""
++}
++
++// GlobalProxyMasked 返回脱敏后的国际版统一出口地址（用于日志，不泄露凭据）。
++func GlobalProxyMasked() string {
++	routes.mu.RLock()
++	raw := routes.globalAddr
++	routes.mu.RUnlock()
++	if raw == "" {
++		return ""
++	}
++	u, err := url.Parse(raw)
++	if err != nil {
++		return "<invalid>"
++	}
++	if u.User != nil {
++		u.User = url.UserPassword(u.User.Username(), "***")
++	}
++	return u.String()
++}
++
++// GlobalTransport 返回国际版统一出口对应的出站 Transport。
++// 未配置时返回 (nil, nil)；地址非法时返回明确错误（不静默直连）。
++func GlobalTransport() (*http.Transport, error) {
++	routes.mu.RLock()
++	addr := routes.globalAddr
++	cached := routes.globalCache
++	routes.mu.RUnlock()
++	if addr == "" {
++		return nil, nil
++	}
++	if cached != nil {
++		return cached, nil
++	}
++	u, err := normalizeProxyURL(addr)
++	if err != nil {
++		return nil, fmt.Errorf("国际版统一出口 global.proxy 地址无效：%w", err)
++	}
++	tr := newTransport()
++	tr.Proxy = http.ProxyURL(u)
++	routes.mu.Lock()
++	if routes.globalAddr == addr {
++		routes.globalCache = tr
++	}
++	routes.mu.Unlock()
++	return tr, nil
++}
++
+ // ConfigureProxies 注入「线路名 → 代理地址」表（main 启动时调用一次；传 nil 清空）。
+ func ConfigureProxies(table map[string]string) {
+ 	routes.mu.Lock()

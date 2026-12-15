@@ -28,6 +28,7 @@ from .routers import (
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
     modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog, codearts_setup,
+    wb_global_proxy,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -114,9 +115,11 @@ def _start_services() -> None:
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
+    wb_global_proxy.start_monitor()
 
 
 async def _stop_services() -> None:
+    await wb_global_proxy.stop_monitor()
     dbmaintenance.stop_scheduler()
     tasklog.stop_collector()
     accountrisk.stop()
