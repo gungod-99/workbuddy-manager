@@ -42,7 +42,7 @@ from ..services import codearts, codearts_payload, platforms, wb_groups
 from ..services.errtext import err_text
 from ..services import inference_stream
 from ..routers.security import get_config as get_security_config
-from ..services import tap as tap_svc
+from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -59,7 +59,10 @@ _STOP_REASON = {
     'length': 'max_tokens',
     'tool_calls': 'tool_use',
     'function_call': 'tool_use',
-    'content_filter': 'end_turn',
+    # Anthropic 把内容安全拦截表达成 refusal，而不是普通的 end_turn；
+    # 客户端据此决定是否展示拒绝原因 / 触发重试。
+    'content_filter': 'refusal',
+    'refusal': 'refusal',
 }
 
 
@@ -435,6 +438,7 @@ def to_openai_request(body: dict) -> dict:
                 # 正确做法：tool 消息只留文字，图片提升到紧随其后的 user 消息。
                 raw_result = block.get('content')
                 result_text = _text_of(raw_result)
+                is_error = block.get('is_error') is True
                 result_images: list[dict] = []
                 if isinstance(raw_result, list):
                     for sub in raw_result:
@@ -448,6 +452,11 @@ def to_openai_request(body: dict) -> dict:
                     result_text = str(raw_result or '')
                 elif not result_text:
                     result_text = '[图片]'  # 上游要求 tool content 非空
+                if is_error:
+                    # OpenAI 的 role:tool 消息没有 is_error 字段，只能把语义写进
+                    # 文本，否则模型会把失败的调用当成正常结果继续推理。
+                    result_text = (f'[tool error] {result_text}'
+                                   if result_text else '[tool error]')
                 tool_images.extend(result_images)
                 tool_results.append({
                     'role': 'tool',
@@ -507,6 +516,10 @@ def to_openai_request(body: dict) -> dict:
     for src, dst in (('temperature', 'temperature'), ('top_p', 'top_p')):
         if body.get(src) is not None:
             out[dst] = body[src]
+    # OpenAI Chat 没有标准 top_k，但上游是 map 透传：能消费就生效，不消费也
+    # 不会报错。丢掉它反而会让 Anthropic 客户端的采样设置静默失效。
+    if body.get('top_k') is not None:
+        out['top_k'] = body['top_k']
     # 推理档位（issue #39）：Anthropic 的 output_config.effort / thinking.budget_tokens
     # → 上游的 reasoning_effort。不映射的话用户选了档位却拿到默认档，且无从自查。
     effort = _reasoning_effort(body)
@@ -801,6 +814,10 @@ class _StreamTranslator:
         return out
 
     def _open_think(self) -> list[bytes]:
+        # 每个 thinking block 的 signature 只覆盖**本块**的正文。若不清空，
+        # 同一轮里第二段思考的签名会把第一段也编进去；客户端回传两段时，
+        # 网关解码后会得到重复的推理内容。
+        self.think_buf = ''
         self.think_index = self.next_index
         self.next_index += 1
         return [_event('content_block_start', {
@@ -844,6 +861,15 @@ class _StreamTranslator:
         reasoning = delta.get('reasoning_content')
         if self.thinking and isinstance(reasoning, str) and reasoning:
             if self.think_index is None:
+                # interleaved thinking 可能在正文或工具调用之后再来一段思考。
+                # Anthropic 的 content block 必须按 index 顺序关闭/开启，不能
+                # 让文本块和思考块同时处于打开状态；先关掉当前块再开新思考块。
+                if self.text_index is not None:
+                    out += self._close(self.text_index)
+                    self.text_index = None
+                if self.tool_index is not None:
+                    out += self._close(self.tool_index)
+                    self.tool_index = None
                 out += self._open_think()
             self.think_buf += reasoning
             out.append(_event('content_block_delta', {
@@ -1023,6 +1049,7 @@ async def messages(request: Request):
 
     if mapped:
         payload['model'] = mapped
+    gateway.pin_key_realm_model(payload, key)
     if stream:
         payload.setdefault('stream_options', {})
         if isinstance(payload['stream_options'], dict):
@@ -1102,7 +1129,7 @@ async def messages(request: Request):
 
     if not stream:
         try:
-            async with config.http_client(gateway._inference_timeout(upstream), connect=5) as client:
+            async with grouppool.upstream_client(upstream, gateway._inference_timeout(upstream), connect=5) as client:
                 resp = await client.post(url, json=payload,
                                          headers=up_headers)
             latency = int((time.time() - started) * 1000)
@@ -1139,7 +1166,7 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', rec_status,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort,
+                usage=usage, effort=effort, account=gateway._response_account(resp),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
@@ -1194,7 +1221,7 @@ async def messages(request: Request):
             return _err(f'上游不可用：{error}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = config.http_client(gateway._inference_timeout(upstream), connect=5)
+    client = grouppool.upstream_client(upstream, gateway._inference_timeout(upstream), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
@@ -1208,6 +1235,7 @@ async def messages(request: Request):
         return _err(f'上游不可用：{error}', 502, 'api_error')
 
     status_code = resp.status_code
+    picked_account = gateway._response_account(resp)
 
     if status_code >= 400 and platforms.key_platform(key) == 'ca':
         raw = await resp.aread()
@@ -1449,7 +1477,7 @@ async def messages(request: Request):
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                effort=effort,
+                effort=effort, account=picked_account,
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,

@@ -357,6 +357,11 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'PATCH /api/ca/groups/{group_id}',
         'DELETE /api/ca/groups/{group_id}',
         'POST /api/ca/accounts/group',
+        # WB 国际版统一订阅出口代理配置、节点测速与故障转移控制涉及代理凭据与出站路由，仅对管理员会话开放。
+        'PUT /api/wb-global-proxy',
+        'POST /api/wb-global-proxy/sync',
+        'POST /api/wb-global-proxy/probe',
+        'POST /api/wb-global-proxy/failover-check',
     }
     # 写方法但只要求「已登录」——只读令牌也能调。必须逐个有理由。
     ANY_LOGGED_IN = {

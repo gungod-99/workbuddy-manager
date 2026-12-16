@@ -1662,16 +1662,27 @@ def read_container_logs(limit: int = 200, timestamps: bool = True,
     `WB2API_CHAT_LOG_FILE`：上游把对话行写 stdout、业务行写 stderr，原生模式两者
     是两个文件。Docker 模式忽略它 —— `docker logs` 本来就把两路合并在一起。
     """
-    if container is None and config.WB2API_MODE == 'native':
+    if container is None and config.WB2API_MODE in ('native', 'systemd'):
         source = path or config.WB2API_LOG_FILE
-        try:
-            count = max(1, min(5000, limit))
-            mtime = source.stat().st_mtime
-            with source.open('r', encoding='utf-8', errors='replace') as fh:
-                lines = [ln.rstrip('\r\n') for ln in deque(fh, maxlen=count) if ln.strip()]
-            return (lines, mtime) if with_mtime else lines
-        except Exception:  # noqa: BLE001
-            return ([], None) if with_mtime else []
+        # systemd unit 若把 stdout/stderr 重定向到文件（StandardOutput=append:...），
+        # journal 里只有 systemd 自己的启停行、没有 chat 行；文件存在且非空时优先读
+        # 文件（issue #539），否则再回退 journalctl。
+        use_file = config.WB2API_MODE == 'native'
+        if not use_file:
+            try:
+                use_file = source.is_file() and source.stat().st_size > 0
+            except OSError:
+                use_file = False
+        if use_file:
+            try:
+                count = max(1, min(5000, limit))
+                mtime = source.stat().st_mtime
+                with source.open('r', encoding='utf-8', errors='replace') as fh:
+                    lines = [ln.rstrip('\r\n') for ln in deque(fh, maxlen=count) if ln.strip()]
+                return (lines, mtime) if with_mtime else lines
+            except Exception:  # noqa: BLE001
+                if config.WB2API_MODE == 'native':
+                    return ([], None) if with_mtime else []
 
     import subprocess
 
@@ -1701,7 +1712,43 @@ def read_container_logs(limit: int = 200, timestamps: bool = True,
 # 而带冒号的 `+00:00` 只在别的工具里常见。两种都收，否则 systemd 部署下**每一行**
 # 都匹配不上、日志静默为空 —— 账号回填与任务日志会一起失效，且没有任何报错。
 _JOURNAL_LINE = re.compile(
-    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)[+-]00:?00\s+[^\s:]+(?:\[\d+\])?:\s?(.*)$')
+    # journalctl short-iso-precise 实际带主机名字段：`<ts> <host> <ident>:`；
+    # 某些输出/测试夹具没有 host（`<ts> <ident>:`）。两者都兼容（issue #539）。
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)[+-]00:?00\s+'
+    r'(?:\S+\s+)?[^\s:]+(?:\[\d+\])?:\s?(.*)$')
+
+
+# LogNamespace（systemd 236+）会把某个 unit 的日志写进独立 journal namespace：
+# `journalctl -u <unit>` 只在默认 namespace 里找，于是读到空列表。issue #516 的
+# 现场就是这个组合——unit drop-in 写了 `LogNamespace=workbuddy`，面板的 `-u`
+# 查询永远为空，账号回填静默失效。`systemctl show` 会合并 drop-in，能拿到最终值。
+#
+# 缓存：采集器每 15 秒跑一轮，不能每轮都拉起一个 systemctl。namespace 是 unit
+# 配置，运行期基本不变；service 改名时按 service 键失效。
+_JOURNAL_NS_CACHE: dict[str, tuple[str, float]] = {}
+_JOURNAL_NS_TTL = 300.0
+
+
+def _journal_namespace() -> str:
+    """当前 unit 的 LogNamespace；没配置 / systemctl 不可用返回空串。"""
+    service = config.WB2API_SERVICE
+    now = time.monotonic()
+    cached = _JOURNAL_NS_CACHE.get(service)
+    if cached and now - cached[1] < _JOURNAL_NS_TTL:
+        return cached[0]
+    ns = ''
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ['systemctl', 'show', '-p', 'LogNamespace', '--value', service],
+            capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            ns = (proc.stdout or '').strip()
+    except Exception:  # noqa: BLE001
+        ns = ''
+    _JOURNAL_NS_CACHE[service] = (ns, now)
+    return ns
 
 
 def _journal_lines(limit: int, timestamps: bool) -> list[str]:
@@ -1714,6 +1761,9 @@ def _journal_lines(limit: int, timestamps: bool) -> list[str]:
 
     cmd = ['journalctl', '-u', config.WB2API_SERVICE, '-n', str(limit),
            '--no-pager', '--utc', '-o', 'short-iso-precise']
+    ns = _journal_namespace()
+    if ns:
+        cmd.append(f'--namespace={ns}')
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     except Exception:  # noqa: BLE001
@@ -1892,6 +1942,10 @@ _INT_RANGES: dict[str, tuple[int, int, str]] = {
     'degrade_threshold': (1, 100, '次'),
     'idle_weight_max': (0, 1000, ''),
     'max_body_mb': (1, 256, 'MB'),
+    # 上游首帧等待上限（issue #505）：聊天 SSE 从发出到拿到腾讯响应头的最长时间。
+    # 上游默认 120 秒；长上下文首帧常在 110–130 秒，卡在 120 会随机 502。
+    # 区间与前端输入框保持一致（30–600）。
+    'header_timeout_seconds': (30, 600, '秒'),
 }
 
 _FLOAT_RANGES: dict[str, tuple[float, float, str]] = {
@@ -1990,6 +2044,11 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             val = str(raw or '').strip()
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
+            out[key] = val
+        elif section == 'pool' and key == 'cross_realm':
+            val = str(raw or '').strip().lower() or 'off'
+            if val not in ('off', 'merge', 'cn_first'):
+                raise ValueError('pool.cross_realm 只能是 off、merge 或 cn_first')
             out[key] = val
         elif section == 'pool' and key == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的

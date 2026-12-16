@@ -17,10 +17,10 @@ sys.path.insert(0, str(ROOT))
 from dev.apply_upstream_patches import apply_patches  # noqa: E402
 
 SOURCE_URL = ('https://github.com/ithtelab/workbuddy-manager/releases/download/'
-              'v2.12.1/workbuddy-manager-v2.12.1.tar.gz')
-SOURCE_SHA256 = 'bf4228c66331cc5e83992812eb143ba907bd2f8d37d129f7a528fabdb1b71f6a'
-BASELINE_ID = '46e51d76531f3e17857e1e5723a04da28446f2d6b44fd62a72d2ded40564032b'
-SOURCE_PREFIX = 'workbuddy-manager-v2.12.1/upstream/'
+              'v2.12.7/workbuddy-manager-v2.12.7.tar.gz')
+SOURCE_SHA256 = 'df8f22131962d61432121990dedf67300c523a162ad6fb48dcf5623cbcea8fe7'
+BASELINE_ID = 'aae64815a6dea94abdb323143a86fc1b0c75d87d077df1b84be69bc634505cad'
+SOURCE_PREFIX = 'workbuddy-manager-v2.12.7/upstream/'
 
 
 def digest(path: Path) -> str:

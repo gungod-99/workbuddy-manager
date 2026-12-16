@@ -1,5 +1,5 @@
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index ba52136..f5d78d2 100644
+index ae0e488..906ec1b 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
 @@ -75,6 +75,10 @@ type Config struct {
@@ -14,10 +14,10 @@ index ba52136..f5d78d2 100644
  
  	Upstream struct {
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 5058a76..908262d 100644
+index d4c9918..d3d5e95 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -86,6 +86,11 @@ func main() {
+@@ -87,6 +87,11 @@ func main() {
  	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
  	// 账号级出口线路（issue #210）：面板绑在线路名上，这里把名字解析成地址。
  	upstream.ConfigureProxies(cfg.Proxies)
@@ -51,10 +51,10 @@ index 70612c4..17817e5 100644
  }
  
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index 1b11ca3..b017045 100644
+index e0a1248..6d7c044 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
-@@ -894,6 +894,24 @@ func (c *Client) chatHTTP() *http.Client {
+@@ -935,6 +935,24 @@ func (c *Client) chatHTTP() *http.Client {
  // 绑了线路 → 换成按线路缓存的 Transport（连接池分开，出口不串）。
  // 线路名未知 → 返回 error，**不静默直连**：静默直连等于「以为隔离了其实没有」。
  func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
@@ -79,7 +79,7 @@ index 1b11ca3..b017045 100644
  	name := ""
  	if a != nil {
  		name = strings.TrimSpace(a.ProxyName)
-@@ -1834,7 +1852,11 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+@@ -1983,7 +2001,11 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
  	}
  	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
  	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
@@ -92,7 +92,7 @@ index 1b11ca3..b017045 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -1918,7 +1940,11 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+@@ -2067,7 +2089,11 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
  		req.Header.Set("User-Agent", c.legacyCLIUA(a))
  	}
  	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
@@ -106,10 +106,10 @@ index 1b11ca3..b017045 100644
  		return nil, err
  	}
 diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
-index ca468f2..59fe0b8 100644
+index f2e6eb9..5d2ab4b 100644
 --- a/internal/upstream/global_models.go
 +++ b/internal/upstream/global_models.go
-@@ -331,7 +331,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
+@@ -344,7 +344,11 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
  		req.Header.Set("User-Agent", c.legacyCLIUA(a))
  	}
  	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
@@ -124,10 +124,10 @@ index ca468f2..59fe0b8 100644
  	}
 diff --git a/internal/upstream/global_proxy_test.go b/internal/upstream/global_proxy_test.go
 new file mode 100644
-index 0000000..2039fb6
+index 0000000..c595c46
 --- /dev/null
 +++ b/internal/upstream/global_proxy_test.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,89 @@
 +package upstream
 +
 +import (
@@ -185,6 +185,19 @@ index 0000000..2039fb6
 +	if _, err := c.clientFor(ga, false); err == nil {
 +		t.Fatalf("invalid global.proxy must fail closed")
 +	}
++
++	// socks5:// uses local DNS + custom SOCKS5 dialer (issue #503), unlike socks5h://.
++	ConfigureGlobalProxy("socks5://127.0.0.1:17892")
++	localCl, err := c.clientFor(ga, false)
++	if err != nil {
++		t.Fatalf("global socks5:// clientFor failed: %v", err)
++	}
++	localTr, ok := localCl.Transport.(*http.Transport)
++	if !ok || localTr.Proxy != nil || localTr.DialContext == nil {
++		t.Fatalf("expected local SOCKS5 dialer with Proxy=nil for socks5:// global.proxy")
++	}
++
++	ConfigureGlobalProxy("ftp://bad-proxy:1234")
 +	if _, _, _, _, err := c.globalModelsOnce(ga, "/v3/config"); err == nil {
 +		t.Fatalf("globalModelsOnce must fail closed when global.proxy is invalid")
 +	}
@@ -205,10 +218,10 @@ index 0000000..2039fb6
 +	}
 +}
 diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
-index 1315c1d..7dd5bd0 100644
+index 9d55252..6b1dba8 100644
 --- a/internal/upstream/transport.go
 +++ b/internal/upstream/transport.go
-@@ -146,11 +146,80 @@ var directTransport = sync.OnceValue(func() *http.Transport {
+@@ -146,11 +146,82 @@ var directTransport = sync.OnceValue(func() *http.Transport {
  // 线路表来自 `config.json` 的 `proxies` 段（线路名 → 代理地址）。线路名查不到时
  // **明确报错、不静默直连** —— 静默直连会给出「以为隔离了其实没隔离」这个最坏结果。
  var routes = struct {
@@ -279,8 +292,10 @@ index 1315c1d..7dd5bd0 100644
 +	if err != nil {
 +		return nil, fmt.Errorf("国际版统一出口 global.proxy 地址无效：%w", err)
 +	}
-+	tr := newTransport()
-+	tr.Proxy = http.ProxyURL(u)
++	tr, err := newProxyTransport(u, "国际版统一出口 global.proxy")
++	if err != nil {
++		return nil, err
++	}
 +	routes.mu.Lock()
 +	if routes.globalAddr == addr {
 +		routes.globalCache = tr
@@ -292,3 +307,69 @@ index 1315c1d..7dd5bd0 100644
  // ConfigureProxies 注入「线路名 → 代理地址」表（main 启动时调用一次；传 nil 清空）。
  func ConfigureProxies(table map[string]string) {
  	routes.mu.Lock()
+@@ -211,6 +282,34 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
+ 	return u, nil
+ }
+ 
++// newProxyTransport 按代理协议构造出站 Transport：
++// socks5:// 本机解析 DNS 后交由代理转发 IP；socks5h:// 与 http(s):// 走 ProxyURL。
++func newProxyTransport(u *url.URL, label string) (*http.Transport, error) {
++	tr := newTransport()
++	if strings.EqualFold(u.Scheme, "socks5") {
++		if _, err := socks5HostPort(u); err != nil {
++			return nil, fmt.Errorf("%s 地址无效：%w", label, err)
++		}
++		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
++		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
++		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
++		// http.Transport 用原始域名完成。
++		tr.Proxy = nil
++		tr.DialContext = newLocalSocks5Dialer(u)
++		return tr, nil
++	}
++	// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
++	// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
++	if strings.EqualFold(u.Scheme, "socks5h") {
++		u2 := *u
++		u2.Scheme = "socks5"
++		tr.Proxy = http.ProxyURL(&u2)
++	} else {
++		tr.Proxy = http.ProxyURL(u)
++	}
++	return tr, nil
++}
++
+ // TransportFor 返回线路名对应的出站 Transport：
+ //   - 空名 → 默认（进程级环境代理，见 newTransport）
+ //   - 已配置 → 该线路专属 Transport（按名缓存，连接池与默认分开）
+@@ -243,27 +342,9 @@ func TransportFor(name string) (*http.Transport, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+ 	}
+-	tr := newTransport()
+-	if strings.EqualFold(u.Scheme, "socks5") {
+-		if _, err := socks5HostPort(u); err != nil {
+-			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+-		}
+-		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
+-		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
+-		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
+-		// http.Transport 用原始域名完成。
+-		tr.Proxy = nil
+-		tr.DialContext = newLocalSocks5Dialer(u)
+-	} else {
+-		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
+-		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
+-		if strings.EqualFold(u.Scheme, "socks5h") {
+-			u2 := *u
+-			u2.Scheme = "socks5"
+-			tr.Proxy = http.ProxyURL(&u2)
+-		} else {
+-			tr.Proxy = http.ProxyURL(u)
+-		}
++	tr, err := newProxyTransport(u, fmt.Sprintf("出口线路 %q", name))
++	if err != nil {
++		return nil, err
+ 	}
+ 	routes.mu.Lock()
+ 	if routes.cache == nil {

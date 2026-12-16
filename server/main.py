@@ -8,13 +8,14 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 import json
 import logging
 
-from . import config, db, inflight, keysvc, logsetup, redpacket, security
+from . import config, db, inflight, keysvc, logsetup, redpacket, security, staticmime
 from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
@@ -35,6 +36,10 @@ from .services import (
 # 一旦出现 emoji（账号昵称就可能带）就会抛 UnicodeEncodeError —— 与「成长任务」
 # 那次崩溃同源（issue #147），只是触发条件更少。
 force_utf8_stdio()
+
+# 静态产物必须按标准 MIME 下发：Windows 注册表可能把 .js/.mjs 映射成
+# text/plain，浏览器会拒绝执行并白屏（PR #506）。放在任何静态响应之前。
+staticmime.install()
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +189,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.12.1',
+    version='2.12.7',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -797,6 +802,21 @@ async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JS
 
 
 if config.STATIC_DIR.is_dir():
+    html_files = StaticFiles(directory=str(config.STATIC_DIR))
+
+    def _html_response(path: Path, request: Request):
+        # FileResponse emits validators but does not evaluate conditional requests.
+        # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
+        response = html_files.file_response(path, path.stat(), request.scope)
+        # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
+        # means "the representation exists"; a matching HTML file is therefore
+        # not modified for conditional GET purposes.
+        if response.status_code == 200:
+            inm = request.headers.get('if-none-match', '')
+            if any(tag.strip() == '*' for tag in inm.split(',')):
+                return NotModifiedResponse(response.headers)
+        return response
+
     app.mount('/_next', StaticFiles(directory=str(config.STATIC_DIR / '_next')), name='next-assets')
     if (config.STATIC_DIR / 'favicon.ico').exists():
         @app.get('/favicon.ico', include_in_schema=False)
@@ -804,8 +824,8 @@ if config.STATIC_DIR.is_dir():
             return FileResponse(config.STATIC_DIR / 'favicon.ico')
 
     @app.get('/', include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(config.STATIC_DIR / 'index.html')
+    def index(request: Request):
+        return _html_response(config.STATIC_DIR / 'index.html', request)
 
     @app.get('/{full_path:path}', include_in_schema=False)
     def spa(full_path: str, request: Request):
@@ -834,10 +854,12 @@ if config.STATIC_DIR.is_dir():
                 return RedirectResponse(f'{config.BASE_PATH}{page}', status_code=302)
         target = _safe_static_path(full_path)
         if target is not None:
+            if target.suffix.lower() == '.html':
+                return _html_response(target, request)
             return FileResponse(target)
         index_candidate = _safe_static_path(f'{full_path}/index.html')
         if index_candidate is not None:
-            return FileResponse(index_candidate)
+            return _html_response(index_candidate, request)
         not_found = config.STATIC_DIR / '404.html'
         if not_found.is_file():
             return FileResponse(not_found, status_code=404)

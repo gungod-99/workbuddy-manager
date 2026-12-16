@@ -1,13 +1,14 @@
 # WB / CA 修改版
 
-本分支已合并 [ithtelab/workbuddy-manager](https://github.com/ithtelab/workbuddy-manager) 的 **v2.12.1**，上游提交为 `51352ad`。保留原项目的提交历史、MIT 许可和原作者说明。
+本分支已合并 [ithtelab/workbuddy-manager](https://github.com/ithtelab/workbuddy-manager) 的 **v2.12.7**，上游提交为 `772ba1f`。保留原项目的提交历史、MIT 许可和原作者说明。
 
 `wb-ca` 是修改版分支；`main` 保留原仓库代码，供后续比较、移植更新。CA、分组、平台密钥隔离与账号代理功能保留。
 
 ## 包含的修改
 
 - WB、CA（华为云 CodeArts）账号与页面分开；创建密钥时选择平台，隔离模型、上游、日志、用量与实时统计。
-- WB 账号统一加载到默认池，分组用于限制指定 KEY 的候选账号；未指定分组的 KEY 使用全池，会话、重试、模型目录和工具搜索均遵守分组。
+- WB 账号统一加载到默认池，分组用于限制指定 KEY 的候选账号；未指定分组的 KEY 使用全池，会话、重试、模型目录和工具搜索均遵守分组（Go 补丁 `0081-wb-logical-account-groups.patch`）。
+- WB 国际版（`global` realm）支持 `config.json global.proxy` 整域统一出口代理（Go 补丁 `0082-global-realm-proxy.patch`，兼容 `socks5://` 本机 DNS 与 `socks5h://` 远端 DNS），配合 Manager 的 `wb_global_proxy` 订阅管理与自动故障转移（支持按地区或全部地区筛选节点）。
 - CA 账号由官方 [codearts2api](https://github.com/zhuweiyou/codearts2api) 管理，Manager 通过受保护的内部 RPC 接入，不复制官方账号业务逻辑。
 - CA 账号分组、添加时选择分组、批量移动账号；CA 密钥可限定只使用一个分组，首次选号和失败重试均受限制。
 - CA 新会话按允许的账号池轮询，同一会话保持账号；同一密钥的不同会话可以同时推理，每次请求使用独立的上游任务标识。
@@ -48,7 +49,7 @@ node --test deploy/codearts/account-scope.test.mjs deploy/codearts/account-routi
 
 ## CA 服务接入
 
-此分支使用 Manager **v2.12.1 + 本分支**、官方 codearts2api **v0.1.12**。官方 CA 源码版本为 `fe9bf46d2f14b434253d619859149d64af488037`。Linux 安装与 Compose 均包含 CA 运行服务。
+此分支使用 Manager **v2.12.7 + 本分支**、官方 codearts2api **v0.1.12**。官方 CA 源码版本为 `fe9bf46d2f14b434253d619859149d64af488037`。Linux 安装与 Compose 均包含 CA 运行服务。
 
 ### Linux / systemd
 
@@ -87,7 +88,7 @@ docker compose up -d --build
 
 Compose 同时构建 Manager 与 CA，等待 CA 健康后启动 Manager。默认仍只发布 `127.0.0.1:7864`；上面的变量将其改为 `0.0.0.0:8090`。CA 管理端和内部网关不发布宿主端口。WB 上游仍沿用原部署方式，默认通过 `host.docker.internal:7863` 访问；已有实例请保留原 WB 地址和数据挂载。
 
-新装且需要一起运行 WB 上游时，改用 `docker compose -f docker-compose.full.yml up -d --build`；full 组合从当前代码构建 Manager、CA 和支持账号分组的 WB 网关。WB 构建会验证固定 v2.12.1 源码包的 SHA256，并应用本分支的全部补丁。首次启动会自动生成上游配置与随机内部密钥，Manager 从共享配置读取该密钥。两个组合的 Manager UID/GID 固定为 10001，与 CA 的私有连接文件权限一致。已有独立 WB 部署不要直接切换 full 的新数据卷。
+新装且需要一起运行 WB 上游时，改用 `docker compose -f docker-compose.full.yml up -d --build`；full 组合从当前代码构建 Manager、CA 和支持账号分组的 WB 网关。WB 构建会验证固定 v2.12.7 源码包的 SHA256，并应用本分支的全部补丁（含 `0081`、`0082`）。首次启动会自动生成上游配置与随机内部密钥，Manager 从共享配置读取该密钥。两个组合的 Manager UID/GID 固定为 10001，与 CA 的私有连接文件权限一致。已有独立 WB 部署不要直接切换 full 的新数据卷。
 
 CA 账号状态保存在 `codearts-data` 命名卷，Manager 私有连接文件保存在 `codearts-connection` 命名卷，Manager 数据库仍使用原来的数据挂载。升级重建时保留这些卷，不要使用 `docker compose down -v`。已有独立 CA 数据不会自动迁移到新卷，应先迁移数据再切换服务。
 

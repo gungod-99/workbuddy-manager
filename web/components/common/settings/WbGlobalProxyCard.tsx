@@ -224,7 +224,7 @@ export function WbGlobalProxyCard() {
             setSyncMinutes(val);
             void save({sync_interval_minutes: Number(val)});
           }}>
-            <SelectTrigger className="h-9 text-xs">
+            <SelectTrigger aria-label="自动同步间隔" className="h-9 text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -319,7 +319,7 @@ export function WbGlobalProxyCard() {
                 void save(patch);
               }}
             >
-              <SelectTrigger className="h-9 text-xs">
+              <SelectTrigger aria-label="出口模式" className="h-9 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -337,7 +337,7 @@ export function WbGlobalProxyCard() {
                 disabled={saving}
                 onValueChange={(val) => void save({mode: 'manual', selected_node: val})}
               >
-                <SelectTrigger className="h-9 text-xs">
+                <SelectTrigger aria-label="主节点" className="h-9 text-xs">
                   <SelectValue placeholder="选择一个主节点" />
                 </SelectTrigger>
                 <SelectContent>
@@ -374,6 +374,7 @@ export function WbGlobalProxyCard() {
         <div className="flex flex-wrap items-center gap-6 text-xs">
           <label className="flex items-center gap-2">
             <Switch
+              aria-label="主节点连续失败时自动切换备用节点"
               checked={status.failover_enabled}
               disabled={saving}
               onCheckedChange={(checked) => void save({failover_enabled: checked})}
@@ -382,6 +383,7 @@ export function WbGlobalProxyCard() {
           </label>
           <label className="flex items-center gap-2">
             <Switch
+              aria-label="主节点恢复后自动切回"
               checked={status.auto_failback}
               disabled={saving || !status.failover_enabled}
               onCheckedChange={(checked) => void save({auto_failback: checked})}

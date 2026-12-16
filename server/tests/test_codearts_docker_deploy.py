@@ -49,7 +49,7 @@ def test_fork_compose_keeps_port_timeouts_and_update_repository(name):
     manager = compose(name)['services']['workbuddy-manager']
     environment = manager['environment']
     assert manager['ports'] == ['${WB_BIND_HOST:-127.0.0.1}:${WB_HTTP_PORT:-7864}:7864']
-    assert environment['WB_UPSTREAM_TIMEOUT'] == '${WB_UPSTREAM_TIMEOUT:-120}'
+    assert environment['WB_UPSTREAM_TIMEOUT'] == '${WB_UPSTREAM_TIMEOUT:-}'
     assert environment['WB_CODEARTS_TIMEOUT'] == '${WB_CODEARTS_TIMEOUT:-600}'
     assert environment['WB_STREAM_IDLE_TIMEOUT'] == '${WB_STREAM_IDLE_TIMEOUT:-}'
     assert environment['WB_MANAGER_REPO'] == 'gungod-99/workbuddy-manager'
