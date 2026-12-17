@@ -238,6 +238,20 @@ def attribution_headers() -> dict:
     }
 
 
+def device_headers_disabled() -> bool:
+    """是否关闭合成账号级稳定设备头（X-Machine-ID / X-Session-ID）。
+
+    与上游 `upstream.device_headers` / `WB2A_DEVICE_HEADERS` 保持完全一致：
+    当值为 `off` 时，管理端直连路径也同步停止注入合成设备头，避免与上游行为分裂。
+    """
+    import os
+    env = (os.environ.get('WB2A_DEVICE_HEADERS') or '').strip().lower()
+    if env:
+        return env == 'off'
+    val = str(_read_upstream_sec().get('device_headers') or '').strip().lower()
+    return val == 'off'
+
+
 def device_fingerprint_headers(uid: str | None) -> dict:
     """按账号稳定派生的设备指纹头（X-Machine-ID / X-Session-ID）。
 
@@ -259,6 +273,8 @@ def device_fingerprint_headers(uid: str | None) -> dict:
     值必须相同，否则同一个账号在「经上游」与「直连」两条路上会是两台设备，
     反而制造出可被关联的异常。
     """
+    if device_headers_disabled():
+        return {}
     u = str(uid or '').strip()
     if not u:
         return {}

@@ -529,6 +529,16 @@ class DeviceFingerprintHeaderTest(_Base):
         h = self._last()[2]['headers']
         self.assertEqual(h.get('X-Machine-ID'), self._expect('machine'))
 
+    def test_device_headers_off_disables_synthetic_headers(self) -> None:
+        with mock.patch.object(realm, '_read_upstream_sec', return_value={'device_headers': 'off'}):
+            self.assertEqual(realm.device_fingerprint_headers(self.UID), {})
+            h_bill = realm.billing_headers('cn', {'access_token': 't', 'uid': self.UID})
+            h_chat = realm.headers('cn', 't', self.UID)
+            self.assertNotIn('X-Machine-ID', h_bill)
+            self.assertNotIn('X-Session-ID', h_bill)
+            self.assertNotIn('X-Machine-ID', h_chat)
+            self.assertNotIn('X-Session-ID', h_chat)
+
 
 class ChatUaDesktopAlignmentTest(unittest.TestCase):
     """issue #497：默认出站 UA 对齐官方桌面端（单段 5.11.3）。

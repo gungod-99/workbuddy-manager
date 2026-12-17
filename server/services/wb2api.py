@@ -2121,6 +2121,11 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val not in ('', 'desktop', 'cli'):
                 raise ValueError('upstream.ua_style 只能是 desktop 或 cli（留空 = desktop）')
             out[key] = val
+        elif section == 'upstream' and key == 'device_headers':
+            val = str(raw or '').strip().lower()
+            if val not in ('', 'hub', 'off'):
+                raise ValueError('upstream.device_headers 只能是 hub 或 off（留空 = hub）')
+            out[key] = val or 'hub'
         elif section == 'upstream' and key in _UPSTREAM_TEXT_KEYS:
             # 单行文本：UA、客户端版本、用量归知名度、设备 token 文件路径
             val = str(raw or '').strip()
