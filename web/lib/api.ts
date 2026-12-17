@@ -236,7 +236,7 @@ export interface AuthStartResult {
 }
 
 export const accountApi = {
-  proxies: () => get<{routes: string[]; default: string; global_egress_active?: boolean}>('/api/proxies'),
+  proxies: () => get<{routes: string[]; default: string; cn_default?: string; global_egress_active?: boolean}>('/api/proxies'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
    *  非默认分组返回 null（面板读不到那套实例的 config.json）。 */
   adminApiStatus: (upstreamId?: number | null) =>
@@ -900,6 +900,10 @@ export const proxyApi = {
     post<{updated: number; requested: number; candidates: number; unbound_left: number}>(
       `/api/proxy-routes/${encodeURIComponent(name)}/auto-assign` + groupQs(upstreamId),
       {count}),
+  cnApply: (proxy: string, set_default = true, upstreamId?: number | null) =>
+    post<{total_cn: number; updated: number; proxy: string; cn_default: string}>(
+      '/api/proxy-routes/cn-apply' + groupQs(upstreamId),
+      {proxy, set_default}),
   /** 池配置：开关 / 策略 / 间隔 */
   savePool: (body: {enabled?: boolean; strategy?: string; interval_seconds?: number}) =>
     put<ProxyPool>('/api/settings/proxy-pool', body),
@@ -911,6 +915,8 @@ export const proxyApi = {
   wbGlobal: () => get<WbGlobalProxyStatus>('/api/wb-global-proxy'),
   saveWbGlobal: (body: {
     enabled?: boolean;
+    cn_routes_enabled?: boolean;
+    cn_routes_mode?: 'regions' | 'nodes' | 'both';
     subscription_url?: string;
     mode?: 'auto' | 'manual';
     selected_node?: string;

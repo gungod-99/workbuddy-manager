@@ -471,6 +471,7 @@ export interface RouteBindingsResponse {
 export interface ProxyRouteList {
   routes: ProxyRoute[];
   default: string;
+  cn_default?: string;
   schemes: string[];
   bound_total: number;
   /** 池配置（开关 / 策略 / 间隔） */
@@ -517,9 +518,21 @@ export interface WbGlobalProxyRegion {
   count: number;
 }
 
+export interface WbCnGeneratedRoute {
+  name: string;
+  kind: 'auto' | 'region' | 'node';
+  region: string;
+  label: string;
+  port: number;
+  node_count: number;
+}
+
 export interface WbGlobalProxyStatus {
   enabled: boolean;
   active_egress: string;
+  cn_routes_enabled: boolean;
+  cn_routes_mode: 'regions' | 'nodes' | 'both';
+  cn_routes: WbCnGeneratedRoute[];
   subscription_configured: boolean;
   subscription_url: string;
   socks_port: number;

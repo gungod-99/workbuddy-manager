@@ -358,6 +358,7 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'DELETE /api/ca/groups/{group_id}',
         'POST /api/ca/accounts/group',
         # WB 国际版统一订阅出口代理配置、节点测速与故障转移控制涉及代理凭据与出站路由，仅对管理员会话开放。
+        'POST /api/proxy-routes/cn-apply',
         'PUT /api/wb-global-proxy',
         'POST /api/wb-global-proxy/sync',
         'POST /api/wb-global-proxy/probe',

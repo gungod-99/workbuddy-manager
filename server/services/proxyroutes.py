@@ -644,3 +644,59 @@ async def probe_route(name: str, *, timeout: float = 8.0,
         # 旧版会话模板：拿字面量 `{account}` 去连必然认证失败，换个示例会话名探
         url = config.render_route_url(url, 'wb-probe')
     return await probe_url(url, timeout=timeout, check_url=check_url)
+
+
+CN_DEFAULT_PROXY_SETTING = 'cn_default_proxy'
+
+
+def get_cn_default_proxy() -> str:
+    """新建国内版账号的默认出口（空 = 跟随默认/代理池，'__direct__' = 直连，否则为命名线路）。"""
+    from .. import db
+
+    raw = str(db.get_setting(CN_DEFAULT_PROXY_SETTING, '') or '').strip()
+    if raw and raw != config.DIRECT_ROUTE and raw not in routes():
+        return ''
+    return raw
+
+
+def apply_cn_realm_proxy(target: object, *, auth_dir: Path | None = None,
+                         also_set_default: bool = True) -> dict:
+    """将当前分组（或全部分组）内的全部国内版（cn）账号批量切换到指定出口线路。
+
+    target 允许：
+      · '__direct__'：强制直连
+      · ''：恢复默认出口（跟随代理池）
+      · 线路名（须存在于 proxies 表）
+
+    只改动 realm 为 cn 的账号文件，国际版（global）账号完全不受影响。
+    """
+    from .. import db
+    from . import realm as realmsvc
+
+    clean = str(target or '').strip()
+    if clean and clean != config.DIRECT_ROUTE:
+        clean = validate_name(clean)
+        if clean not in routes():
+            raise RouteError(f'线路 {clean!r} 不存在，请先添加或从订阅同步生成', 404)
+
+    updated = 0
+    total_cn = 0
+    for directory, account in _accounts(auth_dir):
+        if realmsvc.realm_of(account) != 'cn':
+            continue
+        total_cn += 1
+        current = str(account.get('proxy') or '').strip()
+        if current == clean and 'proxy_pool' not in account:
+            continue
+        _write_binding(account['file'], directory, clean)
+        updated += 1
+
+    if also_set_default:
+        db.set_setting(CN_DEFAULT_PROXY_SETTING, clean)
+
+    return {
+        'total_cn': total_cn,
+        'updated': updated,
+        'proxy': clean,
+        'cn_default': get_cn_default_proxy(),
+    }

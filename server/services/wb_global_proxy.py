@@ -49,6 +49,11 @@ FAILBACK_THRESHOLD = 2
 SELECTOR_TAG = 'wb-global'
 AUTO_TAG = 'auto'
 URL_MASK = '***'
+CN_BASE_PORT = 17900
+CN_MAX_ROUTES = 80
+CN_ROUTE_MODES = ('regions', 'nodes', 'both')
+CN_AUTO_OUTBOUND = 'cn-sub-auto'
+_CN_TOKEN_RE = re.compile(r'[A-Za-z0-9._-]+')
 
 # 地区匹配规则（按精确度排序；既识别国旗 emoji，也识别英文缩写和中文地名）
 REGION_SPECS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -170,6 +175,10 @@ def _default_state() -> dict[str, Any]:
         'sub_userinfo': {},
         'nodes': [],
         'skipped': {},
+        'cn_routes_enabled': False,
+        'cn_routes_mode': 'regions',
+        'cn_route_ports': {},
+        'managed_cn_routes': [],
     }
 
 
@@ -201,6 +210,15 @@ def _load_state() -> dict[str, Any]:
         base['sync_interval_minutes'] = DEFAULT_SYNC_MINUTES
     if not isinstance(base['nodes'], list):
         base['nodes'] = []
+    base['cn_routes_enabled'] = bool(base.get('cn_routes_enabled', False))
+    if base.get('cn_routes_mode') not in CN_ROUTE_MODES:
+        base['cn_routes_mode'] = 'regions'
+    if not isinstance(base.get('cn_route_ports'), dict):
+        base['cn_route_ports'] = {}
+    if not isinstance(base.get('managed_cn_routes'), list):
+        base['managed_cn_routes'] = []
+    else:
+        base['managed_cn_routes'] = [str(x).strip() for x in base['managed_cn_routes'] if str(x).strip()]
     return base
 
 
@@ -576,8 +594,194 @@ def failover_candidates(nodes: list[dict[str, Any]], regions: list[str]) -> tupl
     return all_names, True
 
 
+def _slugify_cn_route(raw_name: str, used: set[str], region_code: str = '') -> str:
+    """将任意订阅节点名转为符合 proxyroutes 命名规则（^[A-Za-z0-9._-]{1,32}$）的唯一线路名。"""
+    tokens = _CN_TOKEN_RE.findall(str(raw_name or ''))
+    cleaned = '-'.join(t.strip('._-') for t in tokens if t.strip('._-')).lower()
+    cleaned = re.sub(r'-{2,}', '-', cleaned).strip('._-')
+    reg = str(region_code or '').strip().lower()
+    if reg and reg != 'other':
+        if cleaned == reg or cleaned.startswith(reg + '-'):
+            stem = f'sub-{cleaned}' if cleaned else f'sub-{reg}'
+        else:
+            stem = f'sub-{reg}-{cleaned}' if cleaned else f'sub-{reg}-node'
+    else:
+        stem = f'sub-{cleaned}' if cleaned else 'sub-node'
+    stem = stem[:28].rstrip('._-') or 'sub-node'
+    candidate = stem
+    idx = 2
+    while candidate in used:
+        suffix = f'-{idx}'
+        candidate = stem[:32 - len(suffix)].rstrip('._-') + suffix
+        idx += 1
+    used.add(candidate)
+    return candidate
+
+
+def _allocate_cn_port(name: str, stored_ports: dict[str, Any], used_ports: set[int]) -> int:
+    raw = stored_ports.get(name)
+    if isinstance(raw, int) and CN_BASE_PORT <= raw <= CN_BASE_PORT + 199 and raw not in used_ports:
+        used_ports.add(raw)
+        return raw
+    for port in range(CN_BASE_PORT, CN_BASE_PORT + 200):
+        if port not in used_ports:
+            used_ports.add(port)
+            return port
+    raise GlobalProxyError('国内版代理本地端口池已满（17900~18099）', status=400)
+
+
+def plan_cn_routes(state: dict[str, Any], valid_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """根据订阅节点与生成模式，规划供国内版选用的 SOCKS5 代理线路与稳定本地端口。"""
+    if not state.get('cn_routes_enabled') or not valid_nodes:
+        return []
+
+    mode = str(state.get('cn_routes_mode') or 'regions')
+    if mode not in CN_ROUTE_MODES:
+        mode = 'regions'
+
+    all_tags = [str(n['name']) for n in valid_nodes if n.get('name')]
+    if not all_tags:
+        return []
+
+    by_region: dict[str, list[str]] = {}
+    for raw in valid_nodes:
+        tag = str(raw.get('name') or '')
+        if not tag:
+            continue
+        code, _ = classify_region(tag)
+        by_region.setdefault(code, []).append(tag)
+
+    specs: list[dict[str, Any]] = []
+    used_names: set[str] = set()
+
+    if mode in ('regions', 'both'):
+        used_names.add('sub-auto')
+        specs.append({
+            'name': 'sub-auto',
+            'kind': 'auto',
+            'region': 'ALL',
+            'label': '全区自动择优与故障转移',
+            'outbound_tag': CN_AUTO_OUTBOUND,
+            'targets': all_tags,
+            'node_count': len(all_tags),
+        })
+        order = [c for c, _, _ in REGION_SPECS] + ['OTHER']
+        for code in order:
+            tags = by_region.get(code)
+            if not tags:
+                continue
+            rname = f'sub-{code.lower()}'
+            used_names.add(rname)
+            rlabel = REGION_LABELS.get(code, code)
+            specs.append({
+                'name': rname,
+                'kind': 'region',
+                'region': code,
+                'label': f'{rlabel}地区自动故障转移',
+                'outbound_tag': f'cn-sub-{code.lower()}',
+                'targets': tags,
+                'node_count': len(tags),
+            })
+
+    if mode in ('nodes', 'both'):
+        for raw in valid_nodes:
+            if len(specs) >= CN_MAX_ROUTES:
+                break
+            tag = str(raw.get('name') or '')
+            if not tag:
+                continue
+            code, _ = classify_region(tag)
+            rname = _slugify_cn_route(tag, used_names, code)
+            specs.append({
+                'name': rname,
+                'kind': 'node',
+                'region': code,
+                'label': tag,
+                'outbound_tag': tag,
+                'targets': [tag],
+                'node_count': 1,
+            })
+
+    stored_ports = state.get('cn_route_ports') if isinstance(state.get('cn_route_ports'), dict) else {}
+    used_ports: set[int] = {int(state.get('socks_port') or DEFAULT_SOCKS_PORT),
+                            int(state.get('api_port') or DEFAULT_API_PORT)}
+    new_port_map: dict[str, int] = {}
+    for item in specs:
+        port = _allocate_cn_port(item['name'], stored_ports, used_ports)
+        item['port'] = port
+        new_port_map[item['name']] = port
+    # Preserve existing port bindings cleanly; overwrite map with active allocations
+    state['cn_route_ports'] = new_port_map
+    return specs
+
+
+def sync_upstream_cn_routes(state: dict[str, Any], planned: list[dict[str, Any]]) -> None:
+    """将订阅生成的 CN 代理线路同步写入上游 config.json 的 proxies 段。
+
+    只维护本次/之前由订阅托管的 `sub-*` 线路，绝不覆盖用户手动配置的其他线路；
+    若某条已生成的线路在面板上被修改了 weight 或 enabled，更新地址时保留其权重与开关。
+    """
+    path = config.UPSTREAM_CONFIG
+    old_managed = set(state.get('managed_cn_routes') or [])
+    new_names = [str(r['name']) for r in planned]
+    state['managed_cn_routes'] = new_names
+    if not path.parent.exists() or not path.exists():
+        return
+
+    try:
+        loaded = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise GlobalProxyError(f'无法读取上游配置文件：{exc}', status=500) from exc
+    if not isinstance(loaded, dict):
+        return
+
+    proxies = loaded.get('proxies')
+    table: dict[str, Any] = dict(proxies) if isinstance(proxies, dict) else {}
+    before = json.dumps(table, ensure_ascii=False, sort_keys=True)
+
+    keep_new = set(new_names)
+    for stale in old_managed - keep_new:
+        table.pop(stale, None)
+
+    for item in planned:
+        name = item['name']
+        url = f"socks5h://127.0.0.1:{item['port']}"
+        cur = table.get(name)
+        if isinstance(cur, dict):
+            updated = dict(cur)
+            updated['url'] = url
+            table[name] = updated
+        else:
+            table[name] = url
+
+    after = json.dumps(table, ensure_ascii=False, sort_keys=True)
+    if before == after:
+        return
+
+    if table:
+        loaded['proxies'] = table
+    else:
+        loaded.pop('proxies', None)
+
+    tmp = path.with_name(path.name + '.wb-cn-routes.tmp')
+    try:
+        mode = path.stat().st_mode & 0o777
+        tmp.write_text(json.dumps(loaded, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise GlobalProxyError(f'写入上游代理线路失败：{exc}', status=500) from exc
+
+
 def build_singbox_config(state: dict[str, Any]) -> dict[str, Any]:
-    """构造 sing-box 1.14.4 配置对象。"""
+    """构造 sing-box 1.14.4 配置对象（含国际版统一入口与可选的国内版线路入口）。"""
     outbounds_nodes: list[dict[str, Any]] = []
     valid_nodes: list[dict[str, Any]] = []
     for raw in state.get('nodes') or []:
@@ -595,6 +799,49 @@ def build_singbox_config(state: dict[str, Any]) -> dict[str, Any]:
         default_choice = state['selected_node']
 
     probe_url = str(state.get('probe_url') or DEFAULT_PROBE_URL).strip() or DEFAULT_PROBE_URL
+    cn_planned = plan_cn_routes(state, valid_nodes)
+
+    inbounds: list[dict[str, Any]] = [
+        {
+            'type': 'socks',
+            'tag': 'wb-global-in',
+            'listen': '127.0.0.1',
+            'listen_port': int(state['socks_port']),
+        },
+    ]
+    cn_outbounds: list[dict[str, Any]] = []
+    rules: list[dict[str, Any]] = []
+    for item in cn_planned:
+        in_tag = f"cn-in-{item['name']}"
+        inbounds.append({
+            'type': 'socks',
+            'tag': in_tag,
+            'listen': '127.0.0.1',
+            'listen_port': int(item['port']),
+        })
+        if item['kind'] in ('auto', 'region'):
+            cn_outbounds.append({
+                'type': 'urltest',
+                'tag': item['outbound_tag'],
+                'outbounds': item['targets'],
+                'url': probe_url,
+                'interval': '1m',
+                'tolerance': 50,
+                'idle_timeout': '30m',
+                'interrupt_exist_connections': False,
+            })
+        rules.append({
+            'inbound': [in_tag],
+            'outbound': item['outbound_tag'],
+        })
+
+    route_cfg: dict[str, Any] = {
+        'final': SELECTOR_TAG,
+        'default_domain_resolver': 'local',
+    }
+    if rules:
+        route_cfg['rules'] = rules
+
     return {
         'log': {'level': 'warn', 'timestamp': True},
         'dns': {
@@ -607,14 +854,7 @@ def build_singbox_config(state: dict[str, Any]) -> dict[str, Any]:
                 'secret': clash_secret(),
             },
         },
-        'inbounds': [
-            {
-                'type': 'socks',
-                'tag': 'wb-global-in',
-                'listen': '127.0.0.1',
-                'listen_port': int(state['socks_port']),
-            },
-        ],
+        'inbounds': inbounds,
         'outbounds': [
             {
                 'type': 'selector',
@@ -633,13 +873,11 @@ def build_singbox_config(state: dict[str, Any]) -> dict[str, Any]:
                 'idle_timeout': '30m',
                 'interrupt_exist_connections': False,
             },
+            *cn_outbounds,
             *outbounds_nodes,
             {'type': 'direct', 'tag': 'direct'},
         ],
-        'route': {
-            'final': SELECTOR_TAG,
-            'default_domain_resolver': 'local',
-        },
+        'route': route_cfg,
     }
 
 
@@ -815,8 +1053,10 @@ async def sync_subscription(url: str | None = None) -> dict[str, Any]:
         st['mode'] = 'auto'
         st['selected_node'] = ''
 
-    _save_state(st)
     write_singbox_config(st)
+    cn_planned = plan_cn_routes(st, usable)
+    sync_upstream_cn_routes(st, cn_planned)
+    _save_state(st)
     if st['enabled']:
         sync_upstream_global_proxy(True, st['socks_port'])
     return await get_public_status()
@@ -909,13 +1149,29 @@ async def update_settings(body: dict[str, Any]) -> dict[str, Any]:
             st['probe_url'] = probe_url
             need_rewrite_sb = True
 
-    _save_state(st)
+    if 'cn_routes_enabled' in body:
+        next_cn = bool(body['cn_routes_enabled'])
+        if next_cn != st['cn_routes_enabled']:
+            st['cn_routes_enabled'] = next_cn
+            need_rewrite_sb = True
+
+    if 'cn_routes_mode' in body:
+        cn_mode = str(body.get('cn_routes_mode') or 'regions').strip().lower()
+        if cn_mode not in CN_ROUTE_MODES:
+            raise GlobalProxyError('cn_routes_mode 必须是 regions、nodes 或 both')
+        if cn_mode != st['cn_routes_mode']:
+            st['cn_routes_mode'] = cn_mode
+            need_rewrite_sb = True
 
     if need_sync_sub and st['subscription_url']:
+        _save_state(st)
         return await sync_subscription(st['subscription_url'])
 
     if st['nodes'] and (need_rewrite_sb or not singbox_config_path().exists()):
         write_singbox_config(st)
+    cn_planned = plan_cn_routes(st, st['nodes'])
+    sync_upstream_cn_routes(st, cn_planned)
+    _save_state(st)
 
     if want_select:
         await clash_select(want_select, st)
@@ -1121,9 +1377,25 @@ async def get_public_status(*, refresh_clash: bool = True) -> dict[str, Any]:
         for code in order if code in region_counts
     ]
 
+    cn_planned = plan_cn_routes(st, st['nodes'])
+    cn_routes_view = [
+        {
+            'name': item['name'],
+            'kind': item['kind'],
+            'region': item['region'],
+            'label': item['label'],
+            'port': item['port'],
+            'node_count': item['node_count'],
+        }
+        for item in cn_planned
+    ]
+
     return {
         'enabled': bool(st['enabled']),
         'active_egress': config.wb_global_proxy_url(),
+        'cn_routes_enabled': bool(st['cn_routes_enabled']),
+        'cn_routes_mode': st['cn_routes_mode'],
+        'cn_routes': cn_routes_view,
         'subscription_configured': bool(st['subscription_url']),
         'subscription_url': mask_subscription_url(st['subscription_url']),
         'socks_port': st['socks_port'],

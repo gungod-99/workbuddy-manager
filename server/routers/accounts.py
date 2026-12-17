@@ -522,7 +522,13 @@ def _reload_target(group: dict) -> dict | None:
 
 @router.get('/proxies')
 def available_proxies(user: dict = Depends(security.current_user)) -> dict:
-    out: dict = {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    from ..services import proxyroutes as routesvc
+
+    out: dict = {
+        'routes': sorted(config.proxy_routes()),
+        'default': config.DEFAULT_ACCOUNT_PROXY,
+        'cn_default': routesvc.get_cn_default_proxy(),
+    }
     if config.wb_global_proxy_url():
         out['global_egress_active'] = True
     return out

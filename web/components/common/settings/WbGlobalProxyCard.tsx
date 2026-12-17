@@ -49,7 +49,7 @@ function formatTime(ts?: number): string {
   }
 }
 
-export function WbGlobalProxyCard() {
+export function WbGlobalProxyCard({onRoutesChanged}: {onRoutesChanged?: () => void} = {}) {
   const [status, setStatus] = useState<WbGlobalProxyStatus | null>(null);
   const [subUrl, setSubUrl] = useState('');
   const [syncMinutes, setSyncMinutes] = useState('360');
@@ -80,7 +80,10 @@ export function WbGlobalProxyCard() {
     setSaving(true);
     try {
       applyStatus(await proxyApi.saveWbGlobal(patch));
-      notify.ok('WB 国际版出口配置已保存');
+      if ('cn_routes_enabled' in patch || 'cn_routes_mode' in patch || 'subscription_url' in patch) {
+        onRoutesChanged?.();
+      }
+      notify.ok('WB 订阅与出口配置已保存');
     } catch (e) {
       notify.err(errText(e));
     } finally {
@@ -93,6 +96,7 @@ export function WbGlobalProxyCard() {
     try {
       const next = await proxyApi.syncWbGlobal(subUrl.trim() || undefined);
       applyStatus(next);
+      onRoutesChanged?.();
       notify.ok(`订阅已同步，共 ${next.node_count} 个可用节点`);
     } catch (e) {
       notify.err(errText(e));
@@ -392,6 +396,60 @@ export function WbGlobalProxyCard() {
           </label>
         </div>
       )}
+
+      {/* CN routes generation from subscription */}
+      <div className="space-y-2.5 rounded-xl bg-muted/50 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="text-xs font-medium">同步生成国内版可选代理线路</div>
+            <div className="text-[11px] text-muted-foreground">
+              开启后将订阅节点映射为本地 SOCKS5 线路写入下方「代理线路表」（前缀 <code className="font-mono">sub-</code>），国内版添加账号或整域批绑时可直接选用。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Select
+              value={status.cn_routes_mode || 'regions'}
+              disabled={saving}
+              onValueChange={(val) =>
+                void save({cn_routes_mode: val as 'regions' | 'nodes' | 'both'})
+              }
+            >
+              <SelectTrigger aria-label="国内版线路生成方式" className="h-8 w-[220px] bg-background text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="regions">按地区自动容灾（sub-auto / sub-hk…）</SelectItem>
+                <SelectItem value="nodes">逐节点生成独立线路</SelectItem>
+                <SelectItem value="both">地区容灾 + 逐节点全部生成</SelectItem>
+              </SelectContent>
+            </Select>
+            <Switch
+              aria-label="生成国内版可选代理线路"
+              checked={status.cn_routes_enabled}
+              disabled={saving}
+              onCheckedChange={(checked) => void save({cn_routes_enabled: checked})}
+            />
+          </div>
+        </div>
+        {status.cn_routes_enabled && (
+          status.cn_routes.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {status.cn_routes.slice(0, 14).map((r) => (
+                <Badge key={r.name} variant="secondary" className="font-mono text-[10px]" title={`${r.label} (127.0.0.1:${r.port})`}>
+                  {r.name} · {r.region === 'ALL' ? `${r.node_count}节点` : r.label}
+                </Badge>
+              ))}
+              {status.cn_routes.length > 14 && (
+                <span className="text-muted-foreground">等共 {status.cn_routes.length} 条</span>
+              )}
+            </div>
+          ) : (
+            <div className="text-[11px] text-muted-foreground">
+              {status.node_count === 0 ? '请先在上方填写并同步订阅节点。' : '保存后将写入可用线路。'}
+            </div>
+          )
+        )}
+      </div>
 
       {/* Node list */}
       {status.node_count > 0 && (

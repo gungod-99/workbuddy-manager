@@ -85,6 +85,9 @@ export function ProxyPanel() {
   const [accounts, setAccounts] = useState<RouteAccount[]>([]);
   const [autoFor, setAutoFor] = useState<ProxyRoute | null>(null);
   const [autoCount, setAutoCount] = useState('10');
+  const [cnDefault, setCnDefault] = useState('');
+  const [cnTarget, setCnTarget] = useState('__direct__');
+  const [cnApplying, setCnApplying] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -92,6 +95,9 @@ export function ProxyPanel() {
       setRoutes(list.routes);
       setPool(list.pool);
       setSettings(cfg);
+      const nextCnDef = list.cn_default || '';
+      setCnDefault(nextCnDef);
+      setCnTarget(nextCnDef === '' ? 'default' : nextCnDef);
       setGlobalForm({
         http: cfg.http_configured ? cfg.http_proxy : '',
         update: cfg.update_configured ? cfg.update_proxy : '',
@@ -309,7 +315,7 @@ export function ProxyPanel() {
 
   return (
     <div className="space-y-4">
-      <WbGlobalProxyCard />
+      <WbGlobalProxyCard onRoutesChanged={() => void load()} />
       {showChatScopeWarn && (
         <div className="rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4 text-xs leading-5 text-amber-700 dark:text-amber-300">
           <div className="mb-1 flex items-center gap-1.5 font-medium">
@@ -392,6 +398,55 @@ export function ProxyPanel() {
         </div>
         <div className="mb-3 text-[11px] leading-4 text-muted-foreground">
           <RichText text={t('settings.proxyRoutesDesc')} />
+        </div>
+
+        {/* 国内版整域出口快速应用 + 默认新号线路 */}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border/50 bg-background/60 px-3.5 py-2.5">
+          <div className="space-y-0.5 text-xs">
+            <div className="font-medium">国内版（CN）出口批量应用与新号默认</div>
+            <div className="text-[11px] text-muted-foreground">
+              新建国内版默认：<code className="font-mono">{cnDefault === '__direct__' ? '直连（不走代理）' : (cnDefault || '默认出口（跟随代理池）')}</code>
+              ；可选上方订阅生成的 <code className="font-mono">sub-*</code> 或自建线路一键应用到全部国内版账号（不影响国际版）。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={cnTarget} onValueChange={setCnTarget} disabled={cnApplying}>
+              <SelectTrigger aria-label="国内版整域代理目标" className="h-8 w-52 rounded-full bg-background text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__direct__">{t('accounts.proxyDirectOnly')}</SelectItem>
+                <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
+                {routes.map((r) => (
+                  <SelectItem key={r.name} value={r.name}>{r.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 rounded-full text-xs"
+              disabled={cnApplying}
+              onClick={async () => {
+                setCnApplying(true);
+                try {
+                  const target = cnTarget === 'default' ? '' : cnTarget;
+                  const res = await proxyApi.cnApply(target, true);
+                  setCnDefault(res.cn_default);
+                  notify.ok(`已应用到全部国内版账号（更新 ${res.updated}/${res.total_cn} 台）`);
+                  await load();
+                } catch (e) {
+                  notify.err(errText(e));
+                } finally {
+                  setCnApplying(false);
+                }
+              }}
+            >
+              {cnApplying && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+              应用到全部国内版账号
+            </Button>
+          </div>
         </div>
 
         {shown.length === 0 ? (

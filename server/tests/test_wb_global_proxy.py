@@ -212,3 +212,61 @@ def test_manual_mode_failover_respects_selected_regions_and_auto_failback(env, m
     st3 = asyncio.run(svc.check_and_failover())
     assert st3['runtime']['failover_active'] is False
     assert selected[0] == '🇭🇰HK-CoreNet'
+
+
+def test_cn_routes_generation_preserves_manual_routes_and_applies_only_to_cn_accounts(env, monkeypatch):
+    from server.services import proxyroutes
+
+    auth_dir = env['data_dir'] / 'auths'
+    auth_dir.mkdir()
+    monkeypatch.setattr(config, 'AUTH_DIR', auth_dir)
+
+    cn_file = auth_dir / 'workbuddy-cn-1.json'
+    gl_file = auth_dir / 'workbuddy-gl-1.json'
+    cn_file.write_text(json.dumps({'uid': 'cn-1', 'realm': 'cn', 'proxy': '__direct__'}), encoding='utf-8')
+    gl_file.write_text(json.dumps({'uid': 'gl-1', 'realm': 'global', 'domain': 'www.workbuddy.ai', 'proxy': ''}), encoding='utf-8')
+
+    nodes = svc.parse_subscription_payload(SAMPLE_CLASH_YAML)
+    state = {
+        **svc._default_state(),
+        'enabled': True,
+        'subscription_url': 'https://sub.example.com/path/token',
+        'nodes': nodes,
+        'cn_routes_enabled': True,
+        'cn_routes_mode': 'both',
+    }
+    svc._save_state(state)
+    sb = svc.build_singbox_config(state)
+    planned = svc.plan_cn_routes(state, nodes)
+    svc.sync_upstream_cn_routes(state, planned)
+    svc._save_state(state)
+
+    names = [r['name'] for r in planned]
+    assert 'sub-auto' in names
+    assert {'sub-hk', 'sub-jp', 'sub-sg', 'sub-us'} <= set(names)
+    assert any(r['kind'] == 'node' and 'corenet' in r['name'] for r in planned)
+
+    # sing-box has separate local socks5 inbounds + routing rules + region urltest groups
+    in_tags = {ib['tag'] for ib in sb['inbounds']}
+    assert 'wb-global-in' in in_tags
+    for r in planned:
+        assert f"cn-in-{r['name']}" in in_tags
+    assert len(sb['route']['rules']) == len(planned)
+
+    # Upstream config.json gets sub-* routes while preserving HK-Old manual route
+    saved_cfg = json.loads(env['upstream_cfg'].read_text(encoding='utf-8'))
+    assert saved_cfg['proxies']['HK-Old'] == 'socks5h://127.0.0.1:17890'
+    for r in planned:
+        assert saved_cfg['proxies'][r['name']] == f"socks5h://127.0.0.1:{r['port']}"
+
+    # Batch-applying CN proxy affects ONLY CN accounts and updates cn_default_proxy
+    res = proxyroutes.apply_cn_realm_proxy('sub-hk', auth_dir=auth_dir, also_set_default=True)
+    assert res['total_cn'] == 1 and res['updated'] == 1
+    assert res['cn_default'] == 'sub-hk'
+    assert json.loads(cn_file.read_text(encoding='utf-8'))['proxy'] == 'sub-hk'
+    assert json.loads(gl_file.read_text(encoding='utf-8'))['proxy'] == ''
+
+    # Disabling cn_routes cleans managed sub-* routes while keeping manual HK-Old intact
+    asyncio.run(svc.update_settings({'cn_routes_enabled': False}))
+    saved_after = json.loads(env['upstream_cfg'].read_text(encoding='utf-8'))
+    assert list(saved_after['proxies'].keys()) == ['HK-Old']

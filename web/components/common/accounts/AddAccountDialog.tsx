@@ -1,6 +1,7 @@
 'use client';
 
 import {useCallback, useEffect, useRef, useState} from 'react';
+import Link from 'next/link';
 import {QRCodeSVG} from 'qrcode.react';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
@@ -197,7 +198,10 @@ export function AddAccountDialog({
       setProxyRoutes(data.routes);
       const unified = Boolean(data.global_egress_active);
       setGlobalEgressActive(unified);
-      setProxy(realm === 'global' && unified ? '' : targetUid ? (targetProxy ?? '') : (data.default || undefined));
+      const defaultRoute = realm === 'cn'
+        ? (data.cn_default || data.default || undefined)
+        : (data.default || undefined);
+      setProxy(realm === 'global' && unified ? '' : targetUid ? (targetProxy ?? '') : defaultRoute);
       routeOwnerRef.current = targetUid || 'new';
       setRoutesReady(true);
     }).catch((error) => {
@@ -446,6 +450,19 @@ export function AddAccountDialog({
               <p className="text-[11px] leading-4 text-muted-foreground">
                 {t('addAccount.connectionHint')}
               </p>
+              {realm === 'cn' && routesReady && proxyRoutes.length === 0 && (
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  暂无可用代理线路？可前往{' '}
+                  <Link
+                    href="/settings/proxy"
+                    onClick={() => onOpenChange(false)}
+                    className="font-medium text-primary underline underline-offset-2"
+                  >
+                    设置 → 代理
+                  </Link>
+                  {' '}开启从订阅生成国内版线路或添加自建线路。
+                </p>
+              )}
               {realm === 'global' && proxy && proxy !== '__direct__' && (
                 <p className="text-[11px] leading-4 text-muted-foreground">
                   {t('addAccount.browserProxyHint')}

@@ -65,6 +65,7 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
     return {
         'routes': routes,
         'default': config.DEFAULT_ACCOUNT_PROXY,
+        'cn_default': routesvc.get_cn_default_proxy(),
         'schemes': list(routesvc.SCHEMES),
         'bound_total': sum(item['bound'] for item in routes),
         'pool': routesvc.pool_settings(),
@@ -212,6 +213,28 @@ def auto_assign_route_accounts(name: str, request: Request, body: dict = Body(..
     security.audit(user, 'auto_assign_proxy_route', name,
                    f'自动分配 {result["updated"]}/{result["requested"]} 台；'
                    f'来源 {client_ip(request)}')
+    return result
+
+
+@router.post('/proxy-routes/cn-apply')
+def apply_cn_realm_proxy(request: Request, body: dict = Body(...),
+                         upstream_id: int | None = Query(None),
+                         user: dict = Depends(security.require_session_admin)) -> dict:
+    """将全部国内版（cn）账号一键切换到指定线路（或直连/跟随代理池），并可选设为新建默认。"""
+    target = str(body.get('proxy') or '').strip()
+    also_default = bool(body.get('set_default', True))
+    try:
+        result = routesvc.apply_cn_realm_proxy(
+            target, auth_dir=_auth_dir(upstream_id), also_set_default=also_default,
+        )
+    except routesvc.RouteError as exc:
+        raise _wrap(exc) from exc
+    label = ('强制直连' if target == config.DIRECT_ROUTE
+             else target or '默认出口（跟随代理池）')
+    security.audit(
+        user, 'apply_cn_proxy_route', label,
+        f"更新 {result['updated']}/{result['total_cn']} 个国内版账号；来源 {client_ip(request)}",
+    )
     return result
 
 
