@@ -38,6 +38,7 @@ class AccountPatch(BaseModel):
     enabled: bool | None = None
     nickname: str | None = Field(default=None, min_length=1, max_length=128)
     phone: str | None = Field(default=None, max_length=32)
+    note: str | None = Field(default=None, max_length=200)
 
     @field_validator('phone')
     @classmethod

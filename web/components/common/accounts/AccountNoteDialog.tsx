@@ -4,7 +4,6 @@ import {useEffect, useState} from 'react';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
 import {accountApi, errText} from '@/lib/api';
-import type {Account} from '@/lib/types';
 import {Button} from '@/components/ui/button';
 import {
   Dialog,
@@ -27,20 +26,31 @@ import {Input} from '@/components/ui/input';
  * 账号文件——那是上游按自己 schema 读写的文件，塞自定义字段会被它覆盖。按 uid
  * 存的直接好处：临时停用（改文件名）之后备注还在。
  */
+export interface NoteAccount {
+  file?: string;
+  uid?: string;
+  id?: string;
+  nickname?: string;
+  note?: string;
+}
+
 export function AccountNoteDialog({
   account,
   open,
   onOpenChange,
   onSaved,
   upstreamId,
+  onSave,
 }: {
   /** null = 未选中任何账号（弹窗关闭态） */
-  account: Account | null;
+  account: NoteAccount | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
   /** 账号所在分组（多账号池）：备注端点按分组解析账号文件；null = 默认分组 */
   upstreamId?: number | null;
+  /** 自定义保存逻辑（例如 CA 账号通过 codeartsApi.update 保存备注） */
+  onSave?: (note: string) => Promise<{note?: string} | void>;
 }) {
   const t = useT();
   const [note, setNote] = useState('');
@@ -53,14 +63,17 @@ export function AccountNoteDialog({
       setNote(account?.note ?? '');
       setBusy(false);
     }
-  }, [open, account?.file, account?.note]);
+  }, [open, account?.file, account?.id, account?.note]);
 
   async function save() {
     if (!account || busy) return;
     setBusy(true);
     try {
-      const r = await accountApi.setNote(account.file, note.trim(), upstreamId);
-      notify.ok(t('accounts.noteSaved'), r.note ? r.note : t('accounts.noteCleared'));
+      const trimmed = note.trim();
+      const saved = onSave
+        ? (await onSave(trimmed)) ?? {note: trimmed}
+        : await accountApi.setNote(account.file ?? '', trimmed, upstreamId);
+      notify.ok(t('accounts.noteSaved'), saved.note ? saved.note : t('accounts.noteCleared'));
       onOpenChange(false);
       onSaved();
     } catch (e) {
@@ -76,7 +89,7 @@ export function AccountNoteDialog({
         <DialogHeader>
           <DialogTitle>{t('accounts.noteTitle')}</DialogTitle>
           <DialogDescription>
-            {t('accounts.noteDesc', {name: account?.nickname || account?.uid || ''})}
+            {t('accounts.noteDesc', {name: account?.nickname || account?.uid || account?.id || ''})}
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">

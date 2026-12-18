@@ -145,12 +145,17 @@ async def accounts() -> list[dict]:
     codearts_groups.prune_missing(snapshot, present | set(_pending))
     groups = codearts_groups.memberships()
     contacts = _account_contacts()
+    notes = db.account_notes()
     live = present | set(_pending)
     stale_contacts = set(contacts) - live
     if stale_contacts:
         for account_id in stale_contacts:
             contacts.pop(account_id, None)
         db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
+    for account_id in list(notes):
+        if account_id.startswith('codearts-') and account_id not in live:
+            db.delete_account_note(account_id)
+            notes.pop(account_id, None)
     out = []
     for raw in rows:
         if not isinstance(raw, dict) or raw.get('provider') != 'codearts':
@@ -161,6 +166,7 @@ async def accounts() -> list[dict]:
             continue
         account = _account(raw)
         account['phone'] = contacts.get(account_id) or account['phone']
+        account['note'] = notes.get(account_id, '')
         account['group_id'] = groups.get(account_id)
         out.append(account)
     return out
@@ -277,7 +283,9 @@ async def update_account(account_id: str, patch: dict) -> dict:
     await require_account(account_id)
     patch = dict(patch)
     phone_changed = 'phone' in patch
-    phone = str(patch.pop('phone') or '').strip()
+    phone = str(patch.pop('phone', None) or '').strip()
+    note_changed = 'note' in patch
+    note = ' '.join(str(patch.pop('note', None) or '').split())[:100]
     if patch:
         await rpc('account.update', {'accountId': account_id, 'patch': patch})
         invalidate_catalog()
@@ -288,6 +296,11 @@ async def update_account(account_id: str, patch: dict) -> dict:
         else:
             contacts.pop(account_id, None)
         db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
+    if note_changed:
+        if note:
+            db.set_account_note(account_id, note)
+        else:
+            db.delete_account_note(account_id)
     return {'ok': True}
 
 
@@ -299,6 +312,7 @@ async def delete_account(account_id: str) -> dict:
     contacts = _account_contacts()
     if contacts.pop(account_id, None) is not None:
         db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
+    db.delete_account_note(account_id)
     _pending.pop(account_id, None)
     invalidate_catalog()
     return {'ok': True}

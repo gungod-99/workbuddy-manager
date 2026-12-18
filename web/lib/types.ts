@@ -23,6 +23,7 @@ export interface CodeArtsAccount {
   group_id?: number | null;
   nickname: string;
   phone: string;
+  note?: string;
   enabled: boolean;
   expires_at: number | null;
   is_expired: boolean;

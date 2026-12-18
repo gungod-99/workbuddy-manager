@@ -1,5 +1,6 @@
 import axios, {AxiosError} from 'axios';
 import {BASE_PATH} from './base-path';
+import {extractErrorDetail} from './error-detail';
 import {t, tp} from './i18n';
 import type {Realm} from './realm-context';
 import type {UsageRealm} from './platform-context';
@@ -124,9 +125,9 @@ export const http = axios.create({
  * 偏偏在这条路径上漏出英文，而且对用户没有任何指导意义。
  */
 export function errText(e: unknown): string {
-  const ax = e as AxiosError<{detail?: string; error?: string}>;
+  const ax = e as AxiosError<{detail?: unknown; error?: unknown}>;
   const d = ax?.response?.data;
-  const raw = (typeof d === 'string' ? d : d?.detail || d?.error) || '';
+  const raw = (typeof d === 'string' ? d : extractErrorDetail(d?.detail) || extractErrorDetail(d?.error)) || '';
   if (raw) return tp(raw);
   if (ax?.response?.status === 403) return t('error.forbidden');
   const fallback = ax?.message || '';
@@ -575,7 +576,7 @@ export const codeartsApi = {
   autoCheckin: () => get<import('./types').CodeArtsAutoCheckin>('/api/ca/auto-checkin'),
   saveAutoCheckin: (body: {enabled?: boolean; times?: string[]; jitter_minutes?: number}) =>
     patch<import('./types').CodeArtsAutoCheckin>('/api/ca/auto-checkin', body),
-  update: (accountId: string, body: {enabled?: boolean; nickname?: string; phone?: string}) => patch<{ok: boolean}>(
+  update: (accountId: string, body: {enabled?: boolean; nickname?: string; phone?: string; note?: string}) => patch<{ok: boolean}>(
     `/api/ca/accounts/${encodeURIComponent(accountId)}`, body),
   remove: (accountId: string) => del<{ok: boolean}>(`/api/ca/accounts/${encodeURIComponent(accountId)}`),
   refresh: (accountId: string) => post<{ok: boolean}>(`/api/ca/accounts/${encodeURIComponent(accountId)}/refresh`),

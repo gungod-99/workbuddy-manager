@@ -1,7 +1,7 @@
 'use client';
 
 import {useRef, useState} from 'react';
-import {Check, CheckCircle2, Coins, FolderCog, Loader2, Pause, Pencil, Phone, Play, Plus, RefreshCw, Search, Trash2, Users, X} from 'lucide-react';
+import {Check, CheckCircle2, Coins, FolderCog, Loader2, Pause, Pencil, Phone, Play, Plus, RefreshCw, Search, StickyNote, Trash2, Users, X} from 'lucide-react';
 import {codeartsApi, errText} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {useT} from '@/lib/i18n/provider';
@@ -21,6 +21,7 @@ import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select';
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from '@/components/ui/table';
+import {AccountNoteDialog} from './AccountNoteDialog';
 import {CodeArtsLoginDialog} from './CodeArtsLoginDialog';
 import {CodeArtsCheckinCard} from './CodeArtsCheckinCard';
 import {CodeArtsCreditDetails} from './CodeArtsCreditDetails';
@@ -45,12 +46,13 @@ export function CodeArtsAccounts() {
   const [details, setDetails] = useState<CodeArtsCreditAccount | null>(null);
   const [phoneEditor, setPhoneEditor] = useState<string | null>(null);
   const [phoneDraft, setPhoneDraft] = useState('');
+  const [noteTarget, setNoteTarget] = useState<CodeArtsAccount | null>(null);
   const operationLock = useRef(false);
   const accounts = values.accounts?.accounts ?? EMPTY;
   const credits = values.credits;
   const groups = values.groups?.groups ?? [];
   const balances = new Map(credits?.accounts.map((a) => [a.account_id, a]) ?? []);
-  const filtered = accounts.filter((a) => `${a.nickname} ${a.phone} ${a.id}`.toLowerCase().includes(query.toLowerCase())
+  const filtered = accounts.filter((a) => `${a.nickname} ${a.phone} ${a.note ?? ''} ${a.id}`.toLowerCase().includes(query.toLowerCase())
     && (groupFilter === 'all' || (groupFilter === 'ungrouped' ? a.group_id == null : a.group_id === Number(groupFilter))));
   const selectedVisible = filtered.filter((a) => selected.has(a.id)).map((a) => a.id);
   const active = accounts.filter((a) => a.enabled && !a.is_expired && a.credential_status === 'available').length;
@@ -145,6 +147,11 @@ export function CodeArtsAccounts() {
                   onChange={(event) => setSelected((current) => {const next = new Set(current); if (event.target.checked) next.add(a.id); else next.delete(a.id); return next;})} /></TableCell>}
                 <TableCell className="py-4 pl-5 text-left">
                   <div className="max-w-[220px] truncate font-medium" title={a.nickname}>{a.nickname}</div>
+                  {a.note ? (
+                    <div className="mt-0.5 max-w-[220px] truncate text-[11px] text-muted-foreground" title={a.note}>
+                      {t('accounts.noteLabel')}{a.note}
+                    </div>
+                  ) : null}
                   <div className="mt-1 font-mono text-[10px] text-muted-foreground">{a.id}</div>
                 </TableCell>
                 <TableCell className="text-left">
@@ -159,7 +166,7 @@ export function CodeArtsAccounts() {
                   </form> : <div className="flex min-w-32 items-center gap-1">
                     <span className="flex items-center gap-1 text-xs tabular-nums" title={t('ca.phoneHint')}>{a.phone ? <><Phone className="size-3 text-muted-foreground" />{a.phone}</> : '—'}</span>
                     {isAdmin && <Button size="icon" variant="ghost" disabled={busy !== null} className="size-7 rounded-full text-muted-foreground"
-                      aria-label={t('ca.setPhone', {name: a.nickname})} title={t('ca.phoneHint')} onClick={() => {setPhoneDraft(a.phone); setPhoneEditor(a.id);}}><Pencil /></Button>}
+                      aria-label={t('ca.setPhone', {name: a.nickname})} title={t('ca.phoneHint')} onClick={() => {setPhoneDraft(a.phone ?? ''); setPhoneEditor(a.id);}}><Pencil /></Button>}
                   </div>}
                 </TableCell>
                 <TableCell className="text-left">{isAdmin ? <Select value={a.group_id == null ? 'ungrouped' : String(a.group_id)}
@@ -191,6 +198,12 @@ export function CodeArtsAccounts() {
                 </Badge>{a.refreshable && <div className="mt-1.5 text-[10px] text-muted-foreground">{t('ca.autoRefresh')}</div>}</TableCell>
                 <TableCell className="text-left text-[11px] text-muted-foreground">{a.expires_at ? fmtDateTime(a.expires_at) : t('ca.unknown')}</TableCell>
                 {isAdmin && <TableCell className="pr-4"><div className="flex justify-end gap-1">
+                  <Button size="icon" variant="ghost" disabled={busy !== null}
+                    title={a.note ? t('accounts.noteEditTitle') : t('accounts.noteAdd')}
+                    aria-label={a.note ? t('accounts.noteEditTitle') : t('accounts.noteAdd')}
+                    className="size-8 rounded-full" onClick={() => setNoteTarget(a)}>
+                    <StickyNote className={a.note ? 'text-amber-600 dark:text-amber-400' : ''} />
+                  </Button>
                   <Button size="icon" variant="ghost" disabled={busy !== null} title={a.enabled ? t('ca.disable') : t('ca.enable')}
                     aria-label={a.enabled ? t('ca.disable') : t('ca.enable')} className="size-8 rounded-full"
                     onClick={() => void operate(a.id, () => codeartsApi.update(a.id, {enabled: !a.enabled}))}>{a.enabled ? <Pause /> : <Play />}</Button>
@@ -210,5 +223,16 @@ export function CodeArtsAccounts() {
       defaultGroupId={Number(groupFilter) > 0 ? Number(groupFilter) : null} />
     <CodeArtsGroupsDialog open={groupsOpen} onOpenChange={setGroupsOpen} groups={groups} onSaved={reload} />
     <CodeArtsCreditDetails account={details} onClose={() => setDetails(null)} />
+    <AccountNoteDialog
+      account={noteTarget}
+      open={noteTarget !== null}
+      onOpenChange={(next) => {if (!next) setNoteTarget(null);}}
+      onSaved={() => void reload()}
+      onSave={async (nextNote) => {
+        const normalized = nextNote.replace(/\s+/g, ' ').trim().slice(0, 100);
+        await codeartsApi.update(noteTarget!.id, {note: normalized});
+        return {note: normalized};
+      }}
+    />
   </div>;
 }
