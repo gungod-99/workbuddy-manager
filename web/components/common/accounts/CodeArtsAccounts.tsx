@@ -1,7 +1,7 @@
 'use client';
 
 import {useRef, useState} from 'react';
-import {Check, CheckCircle2, Coins, FolderCog, Loader2, Pause, Pencil, Phone, Play, Plus, RefreshCw, Search, StickyNote, Trash2, Users, X} from 'lucide-react';
+import {Check, CheckCircle2, Coins, FolderCog, Loader2, LogIn, Pause, Pencil, Phone, Play, Plus, RefreshCw, Search, StickyNote, Trash2, Users, X} from 'lucide-react';
 import {codeartsApi, errText} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {useT} from '@/lib/i18n/provider';
@@ -47,6 +47,7 @@ export function CodeArtsAccounts() {
   const [phoneEditor, setPhoneEditor] = useState<string | null>(null);
   const [phoneDraft, setPhoneDraft] = useState('');
   const [noteTarget, setNoteTarget] = useState<CodeArtsAccount | null>(null);
+  const [reloginTarget, setReloginTarget] = useState<CodeArtsAccount | null>(null);
   const operationLock = useRef(false);
   const accounts = values.accounts?.accounts ?? EMPTY;
   const credits = values.credits;
@@ -78,7 +79,7 @@ export function CodeArtsAccounts() {
         <RefreshCw className={isRefreshing ? 'animate-spin' : ''} />{t('common.refresh')}
       </Button>{isAdmin && <><Button size="sm" variant="outline" className="rounded-full" disabled={!!errors.groups}
         onClick={() => setGroupsOpen(true)}><FolderCog />{t('ca.groups.manage')}</Button>
-        <Button size="sm" className="rounded-full" disabled={!!errors.groups} onClick={() => setOpen(true)}><Plus />{t('ca.add')}</Button></>}</>} />
+        <Button size="sm" className="rounded-full" disabled={!!errors.groups} onClick={() => {setReloginTarget(null); setOpen(true);}}><Plus />{t('ca.add')}</Button></>}</>} />
     <PageSectionTabs />
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
       <div className="rounded-2xl border border-border/60 bg-muted/30 p-4">
@@ -199,6 +200,11 @@ export function CodeArtsAccounts() {
                 <TableCell className="text-left text-[11px] text-muted-foreground">{a.expires_at ? fmtDateTime(a.expires_at) : t('ca.unknown')}</TableCell>
                 {isAdmin && <TableCell className="pr-4"><div className="flex justify-end gap-1">
                   <Button size="icon" variant="ghost" disabled={busy !== null}
+                    title={t('ca.relogin')} aria-label={t('ca.reloginTitle', {name: a.nickname})}
+                    className="size-8 rounded-full" onClick={() => {setReloginTarget(a); setOpen(true);}}>
+                    <LogIn className={a.is_expired ? 'text-amber-600 dark:text-amber-400' : ''} />
+                  </Button>
+                  <Button size="icon" variant="ghost" disabled={busy !== null}
                     title={a.note ? t('accounts.noteEditTitle') : t('accounts.noteAdd')}
                     aria-label={a.note ? t('accounts.noteEditTitle') : t('accounts.noteAdd')}
                     className="size-8 rounded-full" onClick={() => setNoteTarget(a)}>
@@ -219,8 +225,8 @@ export function CodeArtsAccounts() {
           {!filtered.length && <EmptyState icon={Users} title={query || groupFilter !== 'all' ? t('ca.noMatches') : t('ca.empty')} description={query || groupFilter !== 'all' ? t('ca.searchHint') : t('ca.emptyHint')} />}
         </section>
       </>}
-    <CodeArtsLoginDialog open={open} onOpenChange={setOpen} onSuccess={reload} groups={groups}
-      defaultGroupId={Number(groupFilter) > 0 ? Number(groupFilter) : null} />
+    <CodeArtsLoginDialog open={open} onOpenChange={(next) => {setOpen(next); if (!next) setReloginTarget(null);}} onSuccess={reload} groups={groups}
+      defaultGroupId={Number(groupFilter) > 0 ? Number(groupFilter) : null} reloginAccount={reloginTarget} />
     <CodeArtsGroupsDialog open={groupsOpen} onOpenChange={setGroupsOpen} groups={groups} onSaved={reload} />
     <CodeArtsCreditDetails account={details} onClose={() => setDetails(null)} />
     <AccountNoteDialog

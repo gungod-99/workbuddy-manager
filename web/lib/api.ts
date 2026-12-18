@@ -558,7 +558,11 @@ export const workbuddyGroupsApi = {
 export const codeartsApi = {
   dashboard: (days = 14) => get<import('./types').CodeArtsDashboardData>('/api/ca/dashboard', {days}),
   list: () => get<{platform: 'ca'; accounts: import('./types').CodeArtsAccount[]}>('/api/ca/accounts'),
-  start: (groupId: number | null = null) => post<import('./types').CodeArtsLoginSession>('/api/ca/auth/start', {group_id: groupId}),
+  start: (groupId: number | null = null, replaceAccountId: string | null = null) =>
+    post<import('./types').CodeArtsLoginSession>('/api/ca/auth/start', {
+      group_id: groupId,
+      ...(replaceAccountId ? {replace_account_id: replaceAccountId} : {}),
+    }),
   groups: () => get<{groups: import('./types').CodeArtsGroup[]}>('/api/ca/groups'),
   createGroup: (name: string) => post<import('./types').CodeArtsGroup>('/api/ca/groups', {name}),
   renameGroup: (id: number, name: string) => patch<import('./types').CodeArtsGroup>(`/api/ca/groups/${id}`, {name}),

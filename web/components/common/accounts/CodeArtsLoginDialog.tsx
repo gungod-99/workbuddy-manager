@@ -3,7 +3,7 @@
 import {useEffect, useRef, useState} from 'react';
 import {ArrowRight, Check, CheckCircle2, Clock3, ExternalLink, Info, Link2, Loader2, RefreshCw, ShieldCheck} from 'lucide-react';
 import {codeartsApi, errText} from '@/lib/api';
-import type {CodeArtsGroup} from '@/lib/types';
+import type {CodeArtsAccount, CodeArtsGroup} from '@/lib/types';
 import {callbackIssue, CodeArtsLoginFlow, type LoginState} from '@/lib/codearts-login';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -15,22 +15,24 @@ import {CopyButton} from '@/components/ui/copy-button';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select';
 import {Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle} from '@/components/animate-ui/radix/dialog';
 
-export function CodeArtsLoginDialog({open, onOpenChange, onSuccess, groups = [], defaultGroupId = null}: {
+export function CodeArtsLoginDialog({open, onOpenChange, onSuccess, groups = [], defaultGroupId = null, reloginAccount = null}: {
   open: boolean; onOpenChange: (value: boolean) => void; onSuccess: () => Promise<boolean>;
-  groups?: CodeArtsGroup[]; defaultGroupId?: number | null;
+  groups?: CodeArtsGroup[]; defaultGroupId?: number | null; reloginAccount?: CodeArtsAccount | null;
 }) {
   const t = useT();
   const [state, setState] = useState<LoginState>({phase: 'idle', login: null, error: ''});
   const [callback, setCallback] = useState('');
   const [validation, setValidation] = useState('');
   const [now, setNow] = useState(Date.now());
-  const [groupId, setGroupId] = useState<number | null>(defaultGroupId);
+  const effectiveDefaultGroup = reloginAccount ? (reloginAccount.group_id ?? null) : defaultGroupId;
+  const [groupId, setGroupId] = useState<number | null>(effectiveDefaultGroup);
   const groupRef = useRef(groupId); groupRef.current = groupId;
-  const latest = useRef({onSuccess, t, defaultGroupId});
-  latest.current = {onSuccess, t, defaultGroupId};
+  const reloginRef = useRef(reloginAccount); reloginRef.current = reloginAccount;
+  const latest = useRef({onSuccess, t, defaultGroupId: effectiveDefaultGroup});
+  latest.current = {onSuccess, t, defaultGroupId: effectiveDefaultGroup};
   const flow = useRef<CodeArtsLoginFlow | null>(null);
   if (!flow.current) {
-    flow.current = new CodeArtsLoginFlow({api: {...codeartsApi, start: () => codeartsApi.start(groupRef.current)}, changed: setState, errorText: errText,
+    flow.current = new CodeArtsLoginFlow({api: {...codeartsApi, start: () => codeartsApi.start(groupRef.current, reloginRef.current?.id ?? null)}, changed: setState, errorText: errText,
       messages: {expired: t('ca.loginExpired'), rejected: t('ca.callbackFailed'), failed: t('ca.loginFailed')},
       success: () => {
         setCallback('');
@@ -74,8 +76,8 @@ export function CodeArtsLoginDialog({open, onOpenChange, onSuccess, groups = [],
     <DialogContent className="w-[calc(100vw-2rem)] min-w-0 max-w-2xl grid-rows-[auto_minmax(0,1fr)_auto]">
       <DialogHeader className="min-w-0 border-b border-border/50 px-4 py-5 pr-12 sm:px-6">
         <div className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><ShieldCheck className="size-4" />Huawei CodeArts</div>
-        <DialogTitle className="text-xl">{t('ca.add')}</DialogTitle>
-        <DialogDescription className="max-w-lg leading-5">{t('ca.loginDescription')}</DialogDescription>
+        <DialogTitle className="text-xl">{reloginAccount ? t('ca.reloginTitle', {name: reloginAccount.nickname}) : t('ca.add')}</DialogTitle>
+        <DialogDescription className="max-w-lg leading-5">{reloginAccount ? t('ca.reloginDescription', {name: reloginAccount.nickname}) : t('ca.loginDescription')}</DialogDescription>
       </DialogHeader>
       {/* Native scrolling avoids ScrollArea's display:table min-content width.
           Fixed field sizing keeps long OAuth URLs from sizing the dialog. */}
@@ -103,7 +105,7 @@ export function CodeArtsLoginDialog({open, onOpenChange, onSuccess, groups = [],
             <CheckCircle2 className="mx-auto mb-4 size-10 text-emerald-600 dark:text-emerald-400" />
             <p className="text-base font-semibold">{t('ca.loginSuccess')}</p>
             <p className="mx-auto mt-2 max-w-sm text-xs leading-6 text-muted-foreground">{t('ca.loginSuccessHint')}</p>
-            <Button variant="outline" className="mt-5 rounded-full" onClick={start}><PlusIcon />{t('ca.addAnother')}</Button>
+            {!reloginAccount && <Button variant="outline" className="mt-5 rounded-full" onClick={start}><PlusIcon />{t('ca.addAnother')}</Button>}
           </div> : <>
             <div className="flex min-w-0 gap-3 rounded-xl bg-muted/60 px-4 py-3 text-xs leading-5 text-muted-foreground">
               <Info className="mt-0.5 size-4 shrink-0" /><p className="min-w-0 break-words">{t('ca.incognitoHint')}</p>

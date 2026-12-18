@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from urllib.parse import parse_qs, urlsplit
 
 from .. import config, db, upstreamsvc
@@ -21,6 +22,17 @@ LOGIN_SECONDS = 180
 _checkin_lock = threading.Lock()
 _schedule_lock = threading.Lock()
 _ACCOUNT_CONTACTS_KEY = 'codearts_account_contacts'
+_LIVE_SOURCES = ('file', 'env', 'runtime', 'memory')
+_dedupe_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_dedupe_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _dedupe_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _dedupe_locks[loop] = lock
+    return lock
 
 
 class CodeArtsError(Exception):
@@ -132,6 +144,163 @@ def _prune_pending() -> None:
             _pending.pop(aid, None)
 
 
+def _account_sort_key(raw: dict, now: float) -> tuple[bool, bool, bool, int, int]:
+    enabled = raw.get('enabled') is not False
+    expires_sec = _seconds(raw.get('expiresAt')) or 0
+    created_sec = _seconds(raw.get('createdAt')) or 0
+    not_expired = expires_sec == 0 or expires_sec > now
+    refreshable = raw.get('refreshable') is True
+    return (enabled, not_expired, refreshable, expires_sec, created_sec)
+
+
+def _row_nickname(raw: dict) -> str:
+    aid = str(raw.get('id') or '')
+    nick = str(raw.get('nickname') or '').strip()
+    if not nick or nick == aid:
+        return ''
+    if raw.get('source') not in _LIVE_SOURCES and raw.get('expiresAt') is None:
+        return ''
+    return nick
+
+
+async def _merge_duplicates_into(survivor_id: str, dup_rows: list[dict], *,
+                                   explicit_group: bool = False,
+                                   preferred_first_id: str | None = None) -> list[str]:
+    from . import codearts_groups
+    if not dup_rows:
+        return []
+    ordered = sorted(
+        dup_rows,
+        key=lambda r: (
+            0 if str(r.get('id') or '') == preferred_first_id else 1,
+            -(_seconds(r.get('createdAt')) or 0),
+        ),
+    )
+    contacts = _account_contacts()
+    notes = db.account_notes()
+    groups = codearts_groups.memberships()
+
+    contacts_dirty = False
+    current_phone = contacts.get(survivor_id, '')
+    current_note = notes.get(survivor_id, '')
+    current_group = groups.get(survivor_id)
+
+    deleted_ids: list[str] = []
+    for old in ordered:
+        old_id = str(old.get('id') or '')
+        if not old_id or old_id == survivor_id:
+            continue
+        if not current_phone:
+            candidate_phone = contacts.get(old_id) or str(old.get('phone') or old.get('mobile') or '')[:32]
+            if candidate_phone:
+                current_phone = candidate_phone
+                contacts[survivor_id] = candidate_phone
+                contacts_dirty = True
+        if not current_note:
+            candidate_note = notes.get(old_id, '')
+            if candidate_note:
+                current_note = candidate_note
+                db.set_account_note(survivor_id, candidate_note)
+        if not explicit_group and current_group is None:
+            candidate_group = groups.get(old_id)
+            if candidate_group is not None:
+                try:
+                    codearts_groups.assign([survivor_id], candidate_group)
+                    current_group = candidate_group
+                except ValueError:
+                    pass
+        try:
+            await rpc('account.delete', {'accountId': old_id})
+        except CodeArtsError:
+            continue
+        codearts_groups.assign([old_id], None)
+        if contacts.pop(old_id, None) is not None:
+            contacts_dirty = True
+        if old_id in notes:
+            db.delete_account_note(old_id)
+        _pending.pop(old_id, None)
+        deleted_ids.append(old_id)
+
+    if contacts_dirty:
+        db.set_setting(_ACCOUNT_CONTACTS_KEY, contacts)
+    if deleted_ids:
+        invalidate_catalog()
+    return deleted_ids
+
+
+async def _dedupe_existing_rows(rows: list[dict]) -> list[dict]:
+    now = time.time()
+    by_nickname: dict[str, list[dict]] = {}
+    for raw in rows:
+        if not isinstance(raw, dict) or raw.get('provider') != 'codearts':
+            continue
+        aid = str(raw.get('id') or '')
+        if not aid or aid in _pending:
+            continue
+        nick = _row_nickname(raw)
+        if nick:
+            by_nickname.setdefault(nick, []).append(raw)
+
+    dup_groups = [group for group in by_nickname.values() if len(group) > 1]
+    if not dup_groups:
+        return rows
+
+    async with _get_dedupe_lock():
+        removed: set[str] = set()
+        for group in dup_groups:
+            ranked = sorted(group, key=lambda r: _account_sort_key(r, now), reverse=True)
+            survivor_id = str(ranked[0].get('id') or '')
+            removed.update(await _merge_duplicates_into(survivor_id, ranked[1:]))
+        if not removed:
+            return rows
+        return [r for r in rows if not (isinstance(r, dict) and str(r.get('id') or '') in removed)]
+
+
+async def _dedupe_after_login(account_id: str, *, replace_account_id: str | None = None,
+                              explicit_group: bool = False) -> None:
+    try:
+        rows: list[dict] = []
+        target_row: dict | None = None
+        for attempt in range(5):
+            value = await rpc('account.list', {'provider': 'codearts'})
+            candidate_rows = (value or {}).get('accounts')
+            if not isinstance(candidate_rows, list):
+                return
+            rows = [r for r in candidate_rows if isinstance(r, dict) and r.get('provider') == 'codearts']
+            target_row = next((r for r in rows if str(r.get('id') or '') == account_id), None)
+            if target_row and _row_nickname(target_row):
+                break
+            if attempt < 4:
+                await asyncio.sleep(0.15)
+        if not target_row:
+            return
+        new_nick = _row_nickname(target_row)
+        dups: list[dict] = []
+        for raw in rows:
+            old_id = str(raw.get('id') or '')
+            if not old_id or old_id == account_id or old_id in _pending:
+                continue
+            old_nick = _row_nickname(raw)
+            same_user = bool(new_nick and old_nick == new_nick)
+            explicit_target = bool(
+                replace_account_id
+                and old_id == replace_account_id
+                and (not new_nick or not old_nick or old_nick == new_nick)
+            )
+            if same_user or explicit_target:
+                dups.append(raw)
+        if dups:
+            async with _get_dedupe_lock():
+                await _merge_duplicates_into(
+                    account_id,
+                    dups,
+                    explicit_group=explicit_group,
+                    preferred_first_id=replace_account_id,
+                )
+    except Exception:
+        return
+
+
 async def accounts() -> list[dict]:
     from . import codearts_groups
     _prune_pending()
@@ -140,6 +309,7 @@ async def accounts() -> list[dict]:
     rows = (value or {}).get('accounts')
     if not isinstance(rows, list):
         raise CodeArtsError('CA 账号列表格式异常，请检查官方服务版本')
+    rows = await _dedupe_existing_rows(rows)
     present = {str(a['id']) for a in rows if isinstance(a, dict)
                and a.get('provider') == 'codearts' and a.get('id')}
     codearts_groups.prune_missing(snapshot, present | set(_pending))
@@ -182,10 +352,12 @@ async def require_account(account_id: str, *, allow_pending: bool = False) -> No
         raise CodeArtsError('CA 账号不存在或登录已经结束', 404)
 
 
-async def start_login(group_id: int | None = None) -> dict:
+async def start_login(group_id: int | None = None, *, replace_account_id: str | None = None) -> dict:
     from . import codearts_groups
     if group_id is not None:
         codearts_groups.require_group(group_id)
+    if replace_account_id is not None:
+        await require_account(replace_account_id)
     _prune_pending()
     # Supported official preference; headless server never tries to open a browser.
     await rpc('loginPreferences.setEnabled', {'enabled': False})
@@ -199,8 +371,14 @@ async def start_login(group_id: int | None = None) -> dict:
     ):
         raise CodeArtsError('CA 授权链接格式异常，请检查官方服务版本')
     expires_at = int(started_at + LOGIN_SECONDS)
-    _pending[aid] = {'expires_at': expires_at, 'cancelled': False,
-                     'submitted': False, 'lock': asyncio.Lock()}
+    _pending[aid] = {
+        'expires_at': expires_at,
+        'cancelled': False,
+        'submitted': False,
+        'lock': asyncio.Lock(),
+        'replace_account_id': replace_account_id,
+        'explicit_group': group_id is not None,
+    }
     if group_id is not None:
         try:
             codearts_groups.assign([aid], group_id)
@@ -221,7 +399,13 @@ async def poll_login(account_id: str) -> dict:
     if value.get('error'):
         out['error'] = safe_error(value['error'])
     if out['done']:
-        _pending.pop(account_id, None)
+        pending_info = _pending.pop(account_id, None) or {}
+        if out['success']:
+            await _dedupe_after_login(
+                account_id,
+                replace_account_id=pending_info.get('replace_account_id'),
+                explicit_group=bool(pending_info.get('explicit_group')),
+            )
         invalidate_catalog()
     elif account_id not in _pending:
         raise CodeArtsError('本轮授权已结束或面板已重启，请重新添加 CA 账号', 409)

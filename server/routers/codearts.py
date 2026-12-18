@@ -23,6 +23,7 @@ class CallbackIn(BaseModel):
 
 class LoginIn(BaseModel):
     group_id: int | None = Field(default=None, ge=1, strict=True)
+    replace_account_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class GroupIn(BaseModel):
@@ -87,7 +88,10 @@ async def dashboard(days: int = Query(default=14, ge=1, le=90),
 async def start_login(body: LoginIn | None = None,
                       user: dict = Depends(security.require_session_admin)) -> dict:
     try:
-        result = await _call(codearts.start_login(body.group_id if body else None))
+        result = await _call(codearts.start_login(
+            body.group_id if body else None,
+            replace_account_id=body.replace_account_id if body else None,
+        ))
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
     security.audit(user, 'ca_login_start', result['account_id'])

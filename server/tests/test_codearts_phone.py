@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from server import db
-from server.services import codearts
+from server.services import codearts, codearts_groups
 from server.tests.test_codearts_platform import context
 
 
@@ -158,3 +158,129 @@ def test_note_is_not_saved_when_official_update_fails(context, monkeypatch):
 
     assert result.status_code == 502
     assert 'codearts-a' not in db.account_notes()
+
+
+def test_ca_relogin_deduplicates_and_inherits_metadata(context, monkeypatch):
+    group = codearts_groups.save_group('77')
+    gid = group['id']
+    deleted = []
+    rows = [
+        {
+            'id': 'codearts-old',
+            'provider': 'codearts',
+            'nickname': 'hw092882911567773',
+            'enabled': True,
+            'source': 'file',
+            'createdAt': 1_000_000_000_000,
+            'expiresAt': 1_000_000_100_000,
+            'refreshable': False,
+        },
+    ]
+
+    async def rpc(method, payload=None, **_kwargs):
+        if method == 'loginPreferences.setEnabled':
+            return None
+        if method == 'account.create':
+            rows.append({
+                'id': 'codearts-new',
+                'provider': 'codearts',
+                'nickname': 'hw092882911567773',
+                'enabled': True,
+                'source': 'file',
+                'createdAt': 4_000_000_000_000,
+                'expiresAt': 4_000_003_600_000,
+                'refreshable': True,
+            })
+            return {'accountId': 'codearts-new', 'loginUrl': 'https://codearts.huaweicloud.com/authorize'}
+        if method == 'login.poll':
+            return {'done': True, 'success': True}
+        if method == 'account.list':
+            return {'accounts': list(rows)}
+        if method == 'account.delete':
+            aid = payload['accountId']
+            deleted.append(aid)
+            rows[:] = [r for r in rows if r['id'] != aid]
+            return None
+        raise AssertionError(method)
+
+    monkeypatch.setattr(codearts, 'rpc', rpc)
+    client = context['client']
+    assert client.patch('/api/ca/accounts/codearts-old', json={'phone': '13700003867', 'note': '旧备注'}).status_code == 200
+    codearts_groups.assign(['codearts-old'], gid)
+
+    started = client.post('/api/ca/auth/start', json={'group_id': None, 'replace_account_id': 'codearts-old'})
+    assert started.status_code == 200, started.text
+    assert started.json()['account_id'] == 'codearts-new'
+
+    polled = client.get('/api/ca/auth/codearts-new/poll')
+    assert polled.status_code == 200
+    assert polled.json() == {'done': True, 'success': True}
+    assert deleted == ['codearts-old']
+
+    accounts = client.get('/api/ca/accounts').json()['accounts']
+    assert [a['id'] for a in accounts] == ['codearts-new']
+    assert accounts[0]['phone'] == '13700003867'
+    assert accounts[0]['note'] == '旧备注'
+    assert accounts[0]['group_id'] == gid
+    assert 'codearts-old' not in db.account_notes()
+    assert 'codearts-old' not in db.get_setting('codearts_account_contacts', {})
+
+
+def test_ca_accounts_list_merges_existing_duplicates_and_keeps_distinct_users(context, monkeypatch):
+    group = codearts_groups.save_group('77')
+    gid = group['id']
+    deleted = []
+    rows = [
+        {
+            'id': 'codearts-dup1',
+            'provider': 'codearts',
+            'nickname': 'hw035877896661924',
+            'enabled': True,
+            'source': 'file',
+            'createdAt': 1_795_595_832_278,
+            'expiresAt': 1_797_571_032_506,
+            'refreshable': True,
+        },
+        {
+            'id': 'codearts-dup2',
+            'provider': 'codearts',
+            'nickname': 'hw035877896661924',
+            'enabled': True,
+            'source': 'file',
+            'createdAt': 1_797_565_782_786,
+            'expiresAt': 4_000_005_000_000,
+            'refreshable': True,
+        },
+        {
+            'id': 'codearts-other',
+            'provider': 'codearts',
+            'nickname': 'hw-other',
+            'enabled': True,
+            'source': 'file',
+            'createdAt': 1_797_565_800_000,
+            'expiresAt': 4_000_006_000_000,
+            'refreshable': True,
+        },
+    ]
+
+    async def rpc(method, payload=None, **_kwargs):
+        if method == 'account.list':
+            return {'accounts': list(rows)}
+        if method == 'account.delete':
+            aid = payload['accountId']
+            deleted.append(aid)
+            rows[:] = [r for r in rows if r['id'] != aid]
+            return None
+        raise AssertionError(method)
+
+    monkeypatch.setattr(codearts, 'rpc', rpc)
+    db.set_setting('codearts_account_contacts', {'codearts-dup1': '15600009188'})
+    db.set_account_note('codearts-dup1', '傻傻')
+    codearts_groups.assign(['codearts-dup1'], gid)
+
+    accounts = context['client'].get('/api/ca/accounts').json()['accounts']
+    assert deleted == ['codearts-dup1']
+    assert [a['id'] for a in accounts] == ['codearts-dup2', 'codearts-other']
+    assert accounts[0]['phone'] == '15600009188'
+    assert accounts[0]['note'] == '傻傻'
+    assert accounts[0]['group_id'] == gid
