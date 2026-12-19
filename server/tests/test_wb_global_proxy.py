@@ -270,3 +270,116 @@ def test_cn_routes_generation_preserves_manual_routes_and_applies_only_to_cn_acc
     asyncio.run(svc.update_settings({'cn_routes_enabled': False}))
     saved_after = json.loads(env['upstream_cfg'].read_text(encoding='utf-8'))
     assert list(saved_after['proxies'].keys()) == ['HK-Old']
+
+
+def test_cn_per_node_same_region_failover_and_balanced_distribution(env, monkeypatch):
+    from server.services import proxyroutes, wb_global_proxy as svc
+
+    auth_dir = env['data_dir'] / 'auths'
+    auth_dir.mkdir()
+    monkeypatch.setattr(config, 'AUTH_DIR', auth_dir)
+
+    sample_yaml = """proxies:
+  - {name: "🇭🇰HK-CoreNet", type: vless, server: 1.1.1.1, port: 443, uuid: "11111111-1111-1111-1111-111111111111", tls: true, network: tcp}
+  - {name: "🇯🇵JP-A", type: vless, server: 2.2.2.1, port: 443, uuid: "22222222-2222-2222-2222-222222222221", tls: true, network: tcp}
+  - {name: "🇯🇵JP-B", type: vless, server: 2.2.2.2, port: 443, uuid: "22222222-2222-2222-2222-222222222222", tls: true, network: tcp}
+  - {name: "🇺🇸US-A", type: vless, server: 3.3.3.1, port: 443, uuid: "33333333-3333-3333-3333-333333333331", tls: true, network: tcp}
+  - {name: "🇺🇸US-B", type: vless, server: 3.3.3.2, port: 443, uuid: "33333333-3333-3333-3333-333333333332", tls: true, network: tcp}
+"""
+    nodes = svc.parse_subscription_payload(sample_yaml)
+    state = {
+        **svc._default_state(),
+        'enabled': True,
+        'subscription_url': 'https://sub.example.com/path/token',
+        'nodes': nodes,
+        'cn_routes_enabled': True,
+        'cn_routes_mode': 'both',
+    }
+    svc._save_state(state)
+    sb = svc.build_singbox_config(state)
+    planned = svc.plan_cn_routes(state, nodes)
+    svc.sync_upstream_cn_routes(state, planned)
+    svc._save_state(state)
+
+    outbounds = {ob['tag']: ob for ob in sb['outbounds']}
+    jp_a = next(r for r in planned if r['kind'] == 'node' and r.get('primary_tag') == '🇯🇵JP-A')
+    assert jp_a['outbound_tag'] == f"cn-pin-{jp_a['name']}"
+    assert outbounds[jp_a['outbound_tag']]['type'] == 'selector'
+    assert outbounds[jp_a['outbound_tag']]['default'] == '🇯🇵JP-A'
+    assert outbounds[jp_a['backup_tag']]['type'] == 'urltest'
+    assert outbounds[jp_a['backup_tag']]['outbounds'] == ['🇯🇵JP-B']
+
+    hk = next(r for r in planned if r['kind'] == 'node' and r.get('primary_tag') == '🇭🇰HK-CoreNet')
+    assert hk['outbound_tag'] == '🇭🇰HK-CoreNet'
+
+    # Failover & failback via mock Clash API
+    selected = {}
+    alive_map = {'🇯🇵JP-A': False, '🇯🇵JP-B': True, '🇺🇸US-A': True, '🇺🇸US-B': True, '🇭🇰HK-CoreNet': True}
+
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == 'GET' and path == '/proxies':
+            return httpx.Response(200, json={'proxies': {
+                svc.SELECTOR_TAG: {'now': svc.AUTO_TAG},
+                svc.AUTO_TAG: {'now': '🇯🇵JP-B'},
+                jp_a['outbound_tag']: {'now': selected.get(jp_a['outbound_tag'], '🇯🇵JP-A')},
+                jp_a['backup_tag']: {'now': '🇯🇵JP-B'},
+            }})
+        if request.method == 'GET' and path.endswith('/delay'):
+            raw_tag = path.split('/')[2]
+            import urllib.parse
+            tag = urllib.parse.unquote(raw_tag)
+            if alive_map.get(tag, True):
+                return httpx.Response(200, json={'delay': 120})
+            return httpx.Response(503, json={'message': 'unreachable'})
+        if request.method == 'PUT' and path.startswith('/proxies/'):
+            import urllib.parse
+            grp = urllib.parse.unquote(path.split('/')[2])
+            body = json.loads(request.content)
+            selected[grp] = body['name']
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(config, 'http_client', lambda *a, **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(fake_handler), trust_env=False))
+
+    asyncio.run(svc.check_and_failover(force=True))
+    assert selected[jp_a['outbound_tag']] == jp_a['backup_tag']
+
+    # Recover primary node -> should fail back cleanly
+    alive_map['🇯🇵JP-A'] = True
+    asyncio.run(svc.check_and_failover(force=True))
+    assert selected[jp_a['outbound_tag']] == '🇯🇵JP-A'
+
+    # Balanced distribution across reachable single-node routes
+    svc._runtime['delays'] = {
+        '🇭🇰HK-CoreNet': {'delay_ms': 100, 'alive': True},
+        '🇯🇵JP-A': {'delay_ms': 80, 'alive': True},
+        '🇯🇵JP-B': {'delay_ms': 90, 'alive': True},
+        '🇺🇸US-A': {'delay_ms': 200, 'alive': True},
+        '🇺🇸US-B': {'delay_ms': None, 'alive': False},  # unreachable -> excluded!
+    }
+    cn_files = []
+    for idx in range(5):
+        p = auth_dir / f'workbuddy-cn-{idx}.json'
+        p.write_text(json.dumps({'uid': f'cn-{idx}', 'realm': 'cn', 'proxy': 'sub-hk'}), encoding='utf-8')
+        cn_files.append(p)
+    gl_file = auth_dir / 'workbuddy-gl-1.json'
+    gl_file.write_text(json.dumps({'uid': 'gl-1', 'realm': 'global', 'domain': 'www.workbuddy.ai', 'proxy': ''}), encoding='utf-8')
+
+    bal = proxyroutes.balance_cn_realm_proxies(auth_dir=auth_dir, also_set_default=True)
+    assert bal['total_cn'] == 5
+    assert bal['updated'] == 5
+    assert bal['eligible_routes'] == 4  # US-B excluded because alive=False
+    assert all(k != 'sub-us-b' for k in bal['distribution'])
+    assert sorted(bal['distribution'].values(), reverse=True) == [2, 1, 1, 1]
+    assert bal['cn_default'] == proxyroutes.CN_BALANCED_ROUTE
+    assert json.loads(gl_file.read_text(encoding='utf-8'))['proxy'] == ''
+
+    # Re-running when already balanced moves 0 accounts
+    bal2 = proxyroutes.balance_cn_realm_proxies(auth_dir=auth_dir, also_set_default=False)
+    assert bal2['updated'] == 0
+
+    # New account default resolution picks least-loaded route (count == 1)
+    picked = proxyroutes.get_cn_default_proxy(auth_dir=auth_dir, resolve_balanced=True)
+    assert bal['distribution'][picked] == 1

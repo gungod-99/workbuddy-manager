@@ -87,6 +87,7 @@ _runtime: dict[str, Any] = {
     'fail_streak': 0,
     'recover_streak': 0,
     'last_check_at': 0,
+    'cn_failovers': {},      # route_name -> {'primary': str, 'backup_now': str, 'fail_streak': int, 'failover_active': bool}
 }
 _monitor_task: asyncio.Task | None = None
 
@@ -692,15 +693,33 @@ def plan_cn_routes(state: dict[str, Any], valid_nodes: list[dict[str, Any]]) -> 
                 continue
             code, _ = classify_region(tag)
             rname = _slugify_cn_route(tag, used_names, code)
-            specs.append({
-                'name': rname,
-                'kind': 'node',
-                'region': code,
-                'label': tag,
-                'outbound_tag': tag,
-                'targets': [tag],
-                'node_count': 1,
-            })
+            peers = [t for t in by_region.get(code, []) if t != tag]
+            if peers:
+                specs.append({
+                    'name': rname,
+                    'kind': 'node',
+                    'region': code,
+                    'label': f'{tag}（同区容灾）',
+                    'outbound_tag': f'cn-pin-{rname}',
+                    'backup_tag': f'cn-bak-{rname}',
+                    'primary_tag': tag,
+                    'failover_peers': peers,
+                    'targets': [tag, *peers],
+                    'node_count': 1 + len(peers),
+                })
+            else:
+                specs.append({
+                    'name': rname,
+                    'kind': 'node',
+                    'region': code,
+                    'label': tag,
+                    'outbound_tag': tag,
+                    'backup_tag': '',
+                    'primary_tag': tag,
+                    'failover_peers': [],
+                    'targets': [tag],
+                    'node_count': 1,
+                })
 
     stored_ports = state.get('cn_route_ports') if isinstance(state.get('cn_route_ports'), dict) else {}
     used_ports: set[int] = {int(state.get('socks_port') or DEFAULT_SOCKS_PORT),
@@ -830,6 +849,26 @@ def build_singbox_config(state: dict[str, Any]) -> dict[str, Any]:
                 'idle_timeout': '30m',
                 'interrupt_exist_connections': False,
             })
+        elif item['kind'] == 'node' and item.get('failover_peers'):
+            bak_tag = str(item['backup_tag'])
+            primary = str(item['primary_tag'])
+            cn_outbounds.append({
+                'type': 'urltest',
+                'tag': bak_tag,
+                'outbounds': item['failover_peers'],
+                'url': probe_url,
+                'interval': '1m',
+                'tolerance': 50,
+                'idle_timeout': '30m',
+                'interrupt_exist_connections': False,
+            })
+            cn_outbounds.append({
+                'type': 'selector',
+                'tag': item['outbound_tag'],
+                'outbounds': [primary, bak_tag],
+                'default': primary,
+                'interrupt_exist_connections': False,
+            })
         rules.append({
             'inbound': [in_tag],
             'outbound': item['outbound_tag'],
@@ -929,23 +968,28 @@ async def clash_proxies(state: dict[str, Any] | None = None) -> dict[str, Any] |
         return None
 
 
-async def clash_select(target: str, state: dict[str, Any] | None = None) -> bool:
+async def _clash_select_group(group_tag: str, target: str, state: dict[str, Any] | None = None) -> bool:
     st = state if state is not None else _load_state()
     try:
         async with config.http_client(4, connect=2, proxy='', lane='wb-global-proxy-api') as client:
             resp = await client.put(
-                f'{_api_base(st)}/proxies/{quote(SELECTOR_TAG, safe="")}',
+                f'{_api_base(st)}/proxies/{quote(group_tag, safe="")}',
                 json={'name': target},
                 headers=_api_headers(),
             )
         if resp.status_code in (200, 204):
             _runtime['api_reachable'] = True
-            if target != AUTO_TAG:
-                _runtime['active_node'] = target
             return True
         return False
     except Exception:  # noqa: BLE001
         return False
+
+
+async def clash_select(target: str, state: dict[str, Any] | None = None) -> bool:
+    ok = await _clash_select_group(SELECTOR_TAG, target, state)
+    if ok and target != AUTO_TAG:
+        _runtime['active_node'] = target
+    return ok
 
 
 async def clash_probe_node(name: str, state: dict[str, Any] | None = None,
@@ -1192,6 +1236,90 @@ def _clear_failover() -> None:
 
 # ── 主动故障转移引擎 ────────────────────────────────────────────────────
 
+async def _check_cn_node_failovers(st: dict[str, Any], proxies: dict[str, Any], *, force: bool = False) -> None:
+    """对 CN 单节点线路（cn-pin-*）执行同区域自动故障转移与主节点恢复回切。"""
+    cn_planned = plan_cn_routes(st, st['nodes'])
+    pin_routes = [r for r in cn_planned if r.get('kind') == 'node' and r.get('failover_peers')]
+    if not pin_routes:
+        _runtime['cn_failovers'] = {}
+        return
+
+    primaries = list(dict.fromkeys(str(r['primary_tag']) for r in pin_routes))
+    await probe_nodes(primaries)
+
+    failed_peers: list[str] = []
+    for r in pin_routes:
+        primary = str(r['primary_tag'])
+        if not (_runtime['delays'].get(primary) or {}).get('alive'):
+            for peer in r['failover_peers']:
+                if peer not in failed_peers:
+                    failed_peers.append(peer)
+    if failed_peers:
+        await probe_nodes(failed_peers)
+
+    cn_state: dict[str, dict[str, Any]] = _runtime.setdefault('cn_failovers', {})
+    active_names = {r['name'] for r in pin_routes}
+    for stale in list(cn_state):
+        if stale not in active_names:
+            cn_state.pop(stale, None)
+
+    for r in pin_routes:
+        rname = str(r['name'])
+        sel_tag = str(r['outbound_tag'])
+        bak_tag = str(r['backup_tag'])
+        primary = str(r['primary_tag'])
+        peers = list(r['failover_peers'])
+
+        rec = cn_state.setdefault(rname, {
+            'primary': primary,
+            'fail_streak': 0,
+            'recover_streak': 0,
+            'failover_active': False,
+            'backup_now': '',
+        })
+        rec['primary'] = primary
+        sel_now = str((proxies.get(sel_tag) or {}).get('now') or primary)
+        p_alive = bool((_runtime['delays'].get(primary) or {}).get('alive'))
+        bak_now = str((proxies.get(bak_tag) or {}).get('now') or '')
+
+        if sel_now == bak_tag:
+            rec['failover_active'] = True
+            rec['backup_now'] = bak_now
+            if p_alive:
+                rec['recover_streak'] = int(rec.get('recover_streak') or 0) + 1
+                if force or rec['recover_streak'] >= FAILBACK_THRESHOLD:
+                    if await _clash_select_group(sel_tag, primary, st):
+                        rec['failover_active'] = False
+                        rec['fail_streak'] = 0
+                        rec['recover_streak'] = 0
+                        rec['backup_now'] = ''
+                        logger.info('CN 线路 %s 主节点 %s 已恢复，自动切回原 IP', rname, primary)
+            else:
+                rec['recover_streak'] = 0
+        else:
+            rec['failover_active'] = False
+            rec['backup_now'] = ''
+            rec['recover_streak'] = 0
+            if p_alive:
+                rec['fail_streak'] = 0
+            else:
+                rec['fail_streak'] = int(rec.get('fail_streak') or 0) + 1
+                if force or rec['fail_streak'] >= FAILOVER_THRESHOLD:
+                    healthy_peers = [
+                        p for p in peers if (_runtime['delays'].get(p) or {}).get('alive')
+                    ]
+                    if healthy_peers:
+                        await clash_probe_node(bak_tag, st)
+                        if await _clash_select_group(sel_tag, bak_tag, st):
+                            refreshed = await clash_proxies(st) or proxies
+                            bak_now = str((refreshed.get(bak_tag) or {}).get('now') or healthy_peers[0])
+                            rec['failover_active'] = True
+                            rec['fail_streak'] = 0
+                            rec['recover_streak'] = 0
+                            rec['backup_now'] = bak_now
+                            logger.warning('CN 线路 %s 主节点 %s 故障，自动切换同区备用 %s', rname, primary, bak_now)
+
+
 async def check_and_failover(*, force: bool = False) -> dict[str, Any]:
     """执行一次健康检查与必要时的自动故障转移。"""
     st = _load_state()
@@ -1215,95 +1343,85 @@ async def check_and_failover(*, force: bool = False) -> dict[str, Any]:
     pool_tags, _ = failover_candidates(st['nodes'], st['failover_regions'])
     sel_now = str((proxies.get(SELECTOR_TAG) or {}).get('now') or '')
 
-    if st['mode'] == 'auto':
-        if sel_now != AUTO_TAG:
-            await clash_select(AUTO_TAG, st)
-        current = str((proxies.get(AUTO_TAG) or {}).get('now') or '')
-        if current:
-            delay = await clash_probe_node(current, st)
-            if delay is None:
-                _runtime['fail_streak'] += 1
-                if force or _runtime['fail_streak'] >= FAILOVER_THRESHOLD:
-                    # 触发 urltest 候选池全量测速，促使 sing-box 立刻切到健康节点
-                    delays = await probe_nodes(pool_tags)
-                    healthy = sorted(
-                        [(ms, n) for n, ms in delays.items() if ms is not None and n != current],
-                        key=lambda x: x[0],
-                    )
-                    if healthy:
-                        best_ms, best_node = healthy[0]
-                        # 同步触发 auto 组测速让 urltest 内部切换
-                        await clash_probe_node(AUTO_TAG, st)
-                        await clash_proxies(st)
-                        if _runtime['active_node'] == current or not _runtime['active_node']:
-                            await clash_select(best_node, st)
-                            _runtime['failover_active'] = True
-                            _runtime['failover_from'] = current
-                            _runtime['failover_to'] = best_node
-                            _runtime['failover_at'] = int(time.time())
-                            _runtime['failover_reason'] = f'节点 {current} 不可达，已切至 {best_node}（{best_ms}ms）'
-                        logger.warning('国际版代理自动故障转移：%s -> %s (%dms)', current, best_node, best_ms)
-                        _runtime['fail_streak'] = 0
+    try:
+        if st['mode'] == 'auto':
+            if sel_now != AUTO_TAG:
+                await clash_select(AUTO_TAG, st)
+            current = str((proxies.get(AUTO_TAG) or {}).get('now') or '')
+            if current:
+                delay = await clash_probe_node(current, st)
+                if delay is None:
+                    _runtime['fail_streak'] += 1
+                    if force or _runtime['fail_streak'] >= FAILOVER_THRESHOLD:
+                        delays = await probe_nodes(pool_tags)
+                        healthy = sorted(
+                            [(ms, n) for n, ms in delays.items() if ms is not None and n != current],
+                            key=lambda x: x[0],
+                        )
+                        if healthy:
+                            best_ms, best_node = healthy[0]
+                            await clash_probe_node(AUTO_TAG, st)
+                            await clash_proxies(st)
+                            if _runtime['active_node'] == current or not _runtime['active_node']:
+                                await clash_select(best_node, st)
+                                _runtime['failover_active'] = True
+                                _runtime['failover_from'] = current
+                                _runtime['failover_to'] = best_node
+                                _runtime['failover_at'] = int(time.time())
+                                _runtime['failover_reason'] = f'节点 {current} 不可达，已切至 {best_node}（{best_ms}ms）'
+                            logger.warning('国际版代理自动故障转移：%s -> %s (%dms)', current, best_node, best_ms)
+                            _runtime['fail_streak'] = 0
+                else:
+                    _runtime['fail_streak'] = 0
             else:
-                _runtime['fail_streak'] = 0
+                await probe_nodes(pool_tags)
         else:
-            await probe_nodes(pool_tags)
-        return await get_public_status()
+            primary = st['selected_node']
+            if primary:
+                effective = _runtime['failover_to'] if _runtime['failover_active'] and _runtime['failover_to'] else primary
+                if sel_now != effective:
+                    await clash_select(effective, st)
 
-    # manual 模式：指定主节点 + 自动故障转移 + 可选自动切回
-    primary = st['selected_node']
-    if not primary:
-        return await get_public_status()
+                switched_back = False
+                if _runtime['failover_active'] and st['auto_failback']:
+                    p_delay = await clash_probe_node(primary, st)
+                    if p_delay is not None:
+                        _runtime['recover_streak'] += 1
+                        if force or _runtime['recover_streak'] >= FAILBACK_THRESHOLD:
+                            if await clash_select(primary, st):
+                                logger.info('国际版代理主节点恢复，已自动切回 %s (%dms)', primary, p_delay)
+                                _clear_failover()
+                                await clash_proxies(st)
+                                switched_back = True
+                    else:
+                        _runtime['recover_streak'] = 0
 
-    effective = _runtime['failover_to'] if _runtime['failover_active'] and _runtime['failover_to'] else primary
-    if sel_now != effective:
-        await clash_select(effective, st)
-
-    # 若当前处于故障转移状态且允许自动切回，检查主节点是否恢复
-    if _runtime['failover_active'] and st['auto_failback']:
-        p_delay = await clash_probe_node(primary, st)
-        if p_delay is not None:
-            _runtime['recover_streak'] += 1
-            if force or _runtime['recover_streak'] >= FAILBACK_THRESHOLD:
-                if await clash_select(primary, st):
-                    logger.info('国际版代理主节点恢复，已自动切回 %s (%dms)', primary, p_delay)
-                    _clear_failover()
-                    await clash_proxies(st)
-                    return await get_public_status()
-        else:
-            _runtime['recover_streak'] = 0
-
-    cur_delay = await clash_probe_node(effective, st)
-    if cur_delay is not None:
-        _runtime['fail_streak'] = 0
-        return await get_public_status()
-
-    _runtime['fail_streak'] += 1
-    if not st['failover_enabled']:
-        return await get_public_status()
-    if not force and _runtime['fail_streak'] < FAILOVER_THRESHOLD:
-        return await get_public_status()
-
-    # 从选定地区（或全部地区）候选池中挑最快健康备用节点
-    candidates = [n for n in pool_tags if n != effective]
-    if not candidates:
-        return await get_public_status()
-    delays = await probe_nodes(candidates)
-    healthy = sorted([(ms, n) for n, ms in delays.items() if ms is not None], key=lambda x: x[0])
-    if not healthy:
-        _runtime['failover_reason'] = '所选地区内所有备用节点均不可达'
-        return await get_public_status()
-
-    best_ms, best_node = healthy[0]
-    if await clash_select(best_node, st):
-        _runtime['failover_active'] = True
-        _runtime['failover_from'] = primary
-        _runtime['failover_to'] = best_node
-        _runtime['failover_at'] = int(time.time())
-        _runtime['failover_reason'] = f'主节点 {effective} 不可达，已自动切换至 {best_node}（{best_ms}ms）'
-        _runtime['fail_streak'] = 0
-        _runtime['recover_streak'] = 0
-        logger.warning('国际版代理自动故障转移：%s -> %s (%dms)', effective, best_node, best_ms)
+                if not switched_back:
+                    cur_delay = await clash_probe_node(effective, st)
+                    if cur_delay is not None:
+                        _runtime['fail_streak'] = 0
+                    else:
+                        _runtime['fail_streak'] += 1
+                        if st['failover_enabled'] and (force or _runtime['fail_streak'] >= FAILOVER_THRESHOLD):
+                            candidates = [n for n in pool_tags if n != effective]
+                            if candidates:
+                                delays = await probe_nodes(candidates)
+                                healthy = sorted([(ms, n) for n, ms in delays.items() if ms is not None], key=lambda x: x[0])
+                                if not healthy:
+                                    _runtime['failover_reason'] = '所选地区内所有备用节点均不可达'
+                                else:
+                                    best_ms, best_node = healthy[0]
+                                    if await clash_select(best_node, st):
+                                        _runtime['failover_active'] = True
+                                        _runtime['failover_from'] = primary
+                                        _runtime['failover_to'] = best_node
+                                        _runtime['failover_at'] = int(time.time())
+                                        _runtime['failover_reason'] = f'主节点 {effective} 不可达，已自动切换至 {best_node}（{best_ms}ms）'
+                                        _runtime['fail_streak'] = 0
+                                        _runtime['recover_streak'] = 0
+                                        logger.warning('国际版代理自动故障转移：%s -> %s (%dms)', effective, best_node, best_ms)
+    finally:
+        await _check_cn_node_failovers(st, proxies, force=force)
     return await get_public_status()
 
 
@@ -1426,5 +1544,6 @@ async def get_public_status(*, refresh_clash: bool = True) -> dict[str, Any]:
             'failover_at': _runtime['failover_at'],
             'failover_reason': _runtime['failover_reason'],
             'last_check_at': _runtime['last_check_at'],
+            'cn_failovers': _runtime.get('cn_failovers') or {},
         },
     }

@@ -527,7 +527,7 @@ def available_proxies(user: dict = Depends(security.current_user)) -> dict:
     out: dict = {
         'routes': sorted(config.proxy_routes()),
         'default': config.DEFAULT_ACCOUNT_PROXY,
-        'cn_default': routesvc.get_cn_default_proxy(),
+        'cn_default': routesvc.get_cn_default_proxy(resolve_balanced=True),
     }
     if config.wb_global_proxy_url():
         out['global_egress_active'] = True

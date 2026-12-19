@@ -909,6 +909,14 @@ export const proxyApi = {
     post<{total_cn: number; updated: number; proxy: string; cn_default: string}>(
       '/api/proxy-routes/cn-apply' + groupQs(upstreamId),
       {proxy, set_default}),
+  cnBalance: (
+    options: {regions?: string[]; require_same_region_failover?: boolean; set_default?: boolean; probe?: boolean} = {},
+    upstreamId?: number | null,
+  ) =>
+    post<{
+      total_cn: number; updated: number; untouched: number; routes_used: number;
+      eligible_routes: number; distribution: Record<string, number>; cn_default: string;
+    }>('/api/proxy-routes/cn-balance' + groupQs(upstreamId), options),
   /** 池配置：开关 / 策略 / 间隔 */
   savePool: (body: {enabled?: boolean; strategy?: string; interval_seconds?: number}) =>
     put<ProxyPool>('/api/settings/proxy-pool', body),

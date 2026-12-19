@@ -238,6 +238,39 @@ def apply_cn_realm_proxy(request: Request, body: dict = Body(...),
     return result
 
 
+@router.post('/proxy-routes/cn-balance')
+async def balance_cn_realm_proxy(request: Request, body: dict = Body(default={}),
+                                 upstream_id: int | None = Query(None),
+                                 user: dict = Depends(security.require_session_admin)) -> dict:
+    """将全部国内版（cn）账号均衡分散到健康单节点线路（单节点各自带同区自动容灾）。"""
+    from ..services import wb_global_proxy as wbgp
+
+    st = wbgp._load_state()
+    if st.get('nodes') and (not st.get('cn_routes_enabled') or st.get('cn_routes_mode') == 'regions'):
+        await wbgp.update_settings({'cn_routes_enabled': True, 'cn_routes_mode': 'both'})
+    if body.get('probe', True) and st.get('nodes') and st.get('enabled'):
+        try:
+            await wbgp.probe_nodes()
+        except Exception:  # noqa: BLE001
+            pass
+
+    raw_regions = body.get('regions') if isinstance(body.get('regions'), list) else None
+    try:
+        result = routesvc.balance_cn_realm_proxies(
+            auth_dir=_auth_dir(upstream_id),
+            regions=raw_regions,
+            require_same_region_failover=bool(body.get('require_same_region_failover', False)),
+            also_set_default=bool(body.get('set_default', True)),
+        )
+    except routesvc.RouteError as exc:
+        raise _wrap(exc) from exc
+    security.audit(
+        user, 'balance_cn_proxy_routes', str(result['routes_used']),
+        f"均衡 {result['updated']}/{result['total_cn']} 个国内版账号到 {result['routes_used']} 条单节点；来源 {client_ip(request)}",
+    )
+    return result
+
+
 @router.put('/settings/proxy-pool')
 def save_proxy_pool(request: Request, body: dict = Body(...),
                     user: dict = Depends(security.require_session_admin)) -> dict:

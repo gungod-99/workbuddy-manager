@@ -647,16 +647,172 @@ async def probe_route(name: str, *, timeout: float = 8.0,
 
 
 CN_DEFAULT_PROXY_SETTING = 'cn_default_proxy'
+CN_BALANCED_ROUTE = '__balanced__'
 
 
-def get_cn_default_proxy() -> str:
-    """新建国内版账号的默认出口（空 = 跟随默认/代理池，'__direct__' = 直连，否则为命名线路）。"""
+def get_cn_default_proxy(*, auth_dir: Path | None = None, resolve_balanced: bool = False) -> str:
+    """新建国内版账号的默认出口（空 = 跟随默认/代理池，'__direct__' = 直连，'__balanced__' = 均衡分配，否则为命名线路）。"""
     from .. import db
 
     raw = str(db.get_setting(CN_DEFAULT_PROXY_SETTING, '') or '').strip()
+    if raw == CN_BALANCED_ROUTE:
+        return pick_balanced_cn_route(auth_dir=auth_dir) if resolve_balanced else CN_BALANCED_ROUTE
     if raw and raw != config.DIRECT_ROUTE and raw not in routes():
         return ''
     return raw
+
+
+def eligible_cn_node_routes(
+    regions: list[str] | None = None,
+    *,
+    require_same_region_failover: bool = False,
+) -> list[dict[str, Any]]:
+    """列出可参与国内版均衡分发的健康单节点线路（默认优先含同区容灾的节点）。"""
+    from . import wb_global_proxy as wbgp
+
+    st = wbgp._load_state()
+    nodes = list(st.get('nodes') or [])
+    if not nodes:
+        return []
+    planned = wbgp.plan_cn_routes(st, nodes)
+    active_routes = routes()
+    delays = wbgp._runtime.get('delays') or {}
+    wanted_regions = {str(r).strip().upper() for r in (regions or []) if str(r).strip()}
+
+    candidates: list[dict[str, Any]] = []
+    for item in planned:
+        if item.get('kind') != 'node':
+            continue
+        rname = str(item.get('name') or '')
+        if not rname or rname not in active_routes:
+            continue
+        region = str(item.get('region') or '').upper()
+        if wanted_regions and region not in wanted_regions:
+            continue
+        primary = str(item.get('primary_tag') or '')
+        d_info = delays.get(primary) or {}
+        if d_info.get('alive') is False:
+            continue
+        peers = list(item.get('failover_peers') or [])
+        has_failover = any((delays.get(p) or {}).get('alive') is not False for p in peers)
+        candidates.append({
+            'name': rname,
+            'region': region,
+            'primary': primary,
+            'has_failover': has_failover,
+            'delay_ms': d_info.get('delay_ms'),
+        })
+
+    if require_same_region_failover:
+        with_failover = [c for c in candidates if c['has_failover']]
+        if with_failover:
+            candidates = with_failover
+
+    candidates.sort(key=lambda c: (
+        0 if c['has_failover'] else 1,
+        c['delay_ms'] if isinstance(c.get('delay_ms'), int) else 999999,
+        c['name'],
+    ))
+    return candidates
+
+
+def pick_balanced_cn_route(
+    *,
+    auth_dir: Path | None = None,
+    regions: list[str] | None = None,
+    require_same_region_failover: bool = False,
+) -> str:
+    """挑选当前绑定国内版账号最少的一条健康单节点线路（供新号/重登自动分散）。"""
+    from . import realm as realmsvc
+
+    candidates = eligible_cn_node_routes(
+        regions=regions,
+        require_same_region_failover=require_same_region_failover,
+    )
+    if not candidates:
+        return config.DIRECT_ROUTE
+    counts = {c['name']: 0 for c in candidates}
+    for _dir, account in _accounts(auth_dir):
+        if realmsvc.realm_of(account) != 'cn':
+            continue
+        cur = str(account.get('proxy') or '').strip()
+        if cur in counts:
+            counts[cur] += 1
+    return min(
+        range(len(candidates)),
+        key=lambda idx: (counts[candidates[idx]['name']], idx),
+    ) if False else candidates[min(
+        range(len(candidates)),
+        key=lambda idx: (counts[candidates[idx]['name']], idx),
+    )]['name']
+
+
+def balance_cn_realm_proxies(
+    *,
+    auth_dir: Path | None = None,
+    regions: list[str] | None = None,
+    require_same_region_failover: bool = False,
+    also_set_default: bool = True,
+) -> dict[str, Any]:
+    """将国内版（cn）账号按最少占用均衡分散到各健康单节点线路上（尽量少迁移已均衡账号）。"""
+    from .. import db
+    from . import realm as realmsvc
+
+    candidates = eligible_cn_node_routes(
+        regions=regions,
+        require_same_region_failover=require_same_region_failover,
+    )
+    if not candidates:
+        raise RouteError('没有可用的健康单节点订阅线路，请先同步订阅并生成节点线路')
+
+    cn_accounts: list[tuple[Path, dict]] = []
+    for directory, account in _accounts(auth_dir):
+        if realmsvc.realm_of(account) == 'cn':
+            cn_accounts.append((directory, account))
+    cn_accounts.sort(key=lambda pair: (
+        str(pair[1].get('nickname') or pair[1].get('uid') or ''),
+        str(pair[1].get('uid') or ''),
+        str(pair[1].get('file') or ''),
+    ))
+
+    names = [c['name'] for c in candidates]
+    k = len(names)
+    m = len(cn_accounts)
+    q, rem = divmod(m, k)
+    cap = {names[i]: q + (1 if i < rem else 0) for i in range(k)}
+    counts = {name: 0 for name in names}
+
+    keep: list[bool] = [False] * m
+    for idx, (_dir, account) in enumerate(cn_accounts):
+        cur = str(account.get('proxy') or '').strip()
+        if cur in cap and counts[cur] < cap[cur]:
+            counts[cur] += 1
+            keep[idx] = True
+
+    updated = 0
+    for idx, (directory, account) in enumerate(cn_accounts):
+        if keep[idx]:
+            continue
+        target_idx = min(range(k), key=lambda i: (counts[names[i]], i))
+        chosen = names[target_idx]
+        counts[chosen] += 1
+        cur = str(account.get('proxy') or '').strip()
+        if cur != chosen or 'proxy_pool' in account:
+            _write_binding(account['file'], directory, chosen)
+            updated += 1
+
+    if also_set_default:
+        db.set_setting(CN_DEFAULT_PROXY_SETTING, CN_BALANCED_ROUTE)
+
+    return {
+        'total_cn': m,
+        'updated': updated,
+        'untouched': m - updated,
+        'routes_used': sum(1 for name in names if counts[name] > 0) if m > 0 else 0,
+        'eligible_routes': k,
+        'distribution': {name: counts[name] for name in names if counts[name] > 0},
+        'cn_default': get_cn_default_proxy(),
+    }
 
 
 def apply_cn_realm_proxy(target: object, *, auth_dir: Path | None = None,

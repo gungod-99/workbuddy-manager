@@ -97,7 +97,7 @@ export function ProxyPanel() {
       setSettings(cfg);
       const nextCnDef = list.cn_default || '';
       setCnDefault(nextCnDef);
-      setCnTarget(nextCnDef === '' ? 'default' : nextCnDef);
+      setCnTarget(nextCnDef === '' ? 'default' : nextCnDef === '__balanced__' ? '__direct__' : nextCnDef);
       setGlobalForm({
         http: cfg.http_configured ? cfg.http_proxy : '',
         update: cfg.update_configured ? cfg.update_proxy : '',
@@ -405,8 +405,8 @@ export function ProxyPanel() {
           <div className="space-y-0.5 text-xs">
             <div className="font-medium">国内版（CN）出口批量应用与新号默认</div>
             <div className="text-[11px] text-muted-foreground">
-              新建国内版默认：<code className="font-mono">{cnDefault === '__direct__' ? '直连（不走代理）' : (cnDefault || '默认出口（跟随代理池）')}</code>
-              ；可选上方订阅生成的 <code className="font-mono">sub-*</code> 或自建线路一键应用到全部国内版账号（不影响国际版）。
+              新建国内版默认：<code className="font-mono">{cnDefault === '__direct__' ? '直连（不走代理）' : cnDefault === '__balanced__' ? '智能均衡（按最少占用单节点分配）' : (cnDefault || '默认出口（跟随代理池）')}</code>
+              ；可指定固定线路，或一键均衡分散到各健康单节点 IP（同一账号固定走主节点，节点故障时自动切换同区备用 IP）。
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -445,6 +445,28 @@ export function ProxyPanel() {
             >
               {cnApplying && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
               应用到全部国内版账号
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 rounded-full text-xs"
+              disabled={cnApplying}
+              onClick={async () => {
+                setCnApplying(true);
+                try {
+                  const res = await proxyApi.cnBalance({set_default: true});
+                  setCnDefault(res.cn_default);
+                  notify.ok(`已均衡分散到 ${res.routes_used} 个健康单节点（更新 ${res.updated}/${res.total_cn} 台，支持同区故障自动转移）`);
+                  await load();
+                } catch (e) {
+                  notify.err(errText(e));
+                } finally {
+                  setCnApplying(false);
+                }
+              }}
+            >
+              {cnApplying && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+              一键均衡分散（同区容灾）
             </Button>
           </div>
         </div>
