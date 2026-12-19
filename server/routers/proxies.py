@@ -260,6 +260,7 @@ async def balance_cn_realm_proxy(request: Request, body: dict = Body(default={})
             auth_dir=_auth_dir(upstream_id),
             regions=raw_regions,
             require_same_region_failover=bool(body.get('require_same_region_failover', False)),
+            include_direct=bool(body.get('include_direct', True)),
             also_set_default=bool(body.get('set_default', True)),
         )
     except routesvc.RouteError as exc:

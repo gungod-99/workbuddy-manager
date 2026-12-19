@@ -405,8 +405,8 @@ export function ProxyPanel() {
           <div className="space-y-0.5 text-xs">
             <div className="font-medium">国内版（CN）出口批量应用与新号默认</div>
             <div className="text-[11px] text-muted-foreground">
-              新建国内版默认：<code className="font-mono">{cnDefault === '__direct__' ? '直连（不走代理）' : cnDefault === '__balanced__' ? '智能均衡（按最少占用单节点分配）' : (cnDefault || '默认出口（跟随代理池）')}</code>
-              ；可指定固定线路，或一键均衡分散到各健康单节点 IP（同一账号固定走主节点，节点故障时自动切换同区备用 IP）。
+              新建国内版默认：<code className="font-mono">{cnDefault === '__direct__' ? '直连（不走代理）' : cnDefault === '__balanced__' ? '智能均衡（服务器直连 + 单节点按最少占用分配）' : (cnDefault || '默认出口（跟随代理池）')}</code>
+              ；可指定固定线路，或一键均衡分散到服务器直连与各健康单节点 IP（单节点故障时自动切换同区备用 IP）。
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -454,9 +454,9 @@ export function ProxyPanel() {
               onClick={async () => {
                 setCnApplying(true);
                 try {
-                  const res = await proxyApi.cnBalance({set_default: true});
+                  const res = await proxyApi.cnBalance({include_direct: true, set_default: true});
                   setCnDefault(res.cn_default);
-                  notify.ok(`已均衡分散到 ${res.routes_used} 个健康单节点（更新 ${res.updated}/${res.total_cn} 台，支持同区故障自动转移）`);
+                  notify.ok(`已均衡分散到 ${res.routes_used} 个独立出口（含服务器直连与同区容灾节点，更新 ${res.updated}/${res.total_cn} 台）`);
                   await load();
                 } catch (e) {
                   notify.err(errText(e));

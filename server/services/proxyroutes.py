@@ -666,15 +666,14 @@ def eligible_cn_node_routes(
     regions: list[str] | None = None,
     *,
     require_same_region_failover: bool = False,
+    include_direct: bool = True,
 ) -> list[dict[str, Any]]:
-    """列出可参与国内版均衡分发的健康单节点线路（默认优先含同区容灾的节点）。"""
+    """列出可参与国内版均衡分发的健康出口（默认包含服务器直连 `__direct__` + 健康单节点线路）。"""
     from . import wb_global_proxy as wbgp
 
     st = wbgp._load_state()
     nodes = list(st.get('nodes') or [])
-    if not nodes:
-        return []
-    planned = wbgp.plan_cn_routes(st, nodes)
+    planned = wbgp.plan_cn_routes(st, nodes) if nodes else []
     active_routes = routes()
     delays = wbgp._runtime.get('delays') or {}
     wanted_regions = {str(r).strip().upper() for r in (regions or []) if str(r).strip()}
@@ -713,6 +712,15 @@ def eligible_cn_node_routes(
         c['delay_ms'] if isinstance(c.get('delay_ms'), int) else 999999,
         c['name'],
     ))
+
+    if include_direct:
+        candidates.insert(0, {
+            'name': config.DIRECT_ROUTE,
+            'region': 'DIRECT',
+            'primary': config.DIRECT_ROUTE,
+            'has_failover': True,
+            'delay_ms': 0,
+        })
     return candidates
 
 
@@ -721,13 +729,15 @@ def pick_balanced_cn_route(
     auth_dir: Path | None = None,
     regions: list[str] | None = None,
     require_same_region_failover: bool = False,
+    include_direct: bool = True,
 ) -> str:
-    """挑选当前绑定国内版账号最少的一条健康单节点线路（供新号/重登自动分散）。"""
+    """挑选当前绑定国内版账号最少的一条健康出口（包含直连或单节点线路）。"""
     from . import realm as realmsvc
 
     candidates = eligible_cn_node_routes(
         regions=regions,
         require_same_region_failover=require_same_region_failover,
+        include_direct=include_direct,
     )
     if not candidates:
         return config.DIRECT_ROUTE
@@ -738,13 +748,11 @@ def pick_balanced_cn_route(
         cur = str(account.get('proxy') or '').strip()
         if cur in counts:
             counts[cur] += 1
-    return min(
+    best_idx = min(
         range(len(candidates)),
         key=lambda idx: (counts[candidates[idx]['name']], idx),
-    ) if False else candidates[min(
-        range(len(candidates)),
-        key=lambda idx: (counts[candidates[idx]['name']], idx),
-    )]['name']
+    )
+    return candidates[best_idx]['name']
 
 
 def balance_cn_realm_proxies(
@@ -752,15 +760,17 @@ def balance_cn_realm_proxies(
     auth_dir: Path | None = None,
     regions: list[str] | None = None,
     require_same_region_failover: bool = False,
+    include_direct: bool = True,
     also_set_default: bool = True,
 ) -> dict[str, Any]:
-    """将国内版（cn）账号按最少占用均衡分散到各健康单节点线路上（尽量少迁移已均衡账号）。"""
+    """将国内版（cn）账号按最少占用均衡分散到服务器直连 + 健康单节点线路上（尽量少迁移已均衡账号）。"""
     from .. import db
     from . import realm as realmsvc
 
     candidates = eligible_cn_node_routes(
         regions=regions,
         require_same_region_failover=require_same_region_failover,
+        include_direct=include_direct,
     )
     if not candidates:
         raise RouteError('没有可用的健康单节点订阅线路，请先同步订阅并生成节点线路')

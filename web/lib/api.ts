@@ -910,7 +910,10 @@ export const proxyApi = {
       '/api/proxy-routes/cn-apply' + groupQs(upstreamId),
       {proxy, set_default}),
   cnBalance: (
-    options: {regions?: string[]; require_same_region_failover?: boolean; set_default?: boolean; probe?: boolean} = {},
+    options: {
+      regions?: string[]; require_same_region_failover?: boolean;
+      include_direct?: boolean; set_default?: boolean; probe?: boolean;
+    } = {},
     upstreamId?: number | null,
   ) =>
     post<{

@@ -367,19 +367,30 @@ def test_cn_per_node_same_region_failover_and_balanced_distribution(env, monkeyp
     gl_file = auth_dir / 'workbuddy-gl-1.json'
     gl_file.write_text(json.dumps({'uid': 'gl-1', 'realm': 'global', 'domain': 'www.workbuddy.ai', 'proxy': ''}), encoding='utf-8')
 
-    bal = proxyroutes.balance_cn_realm_proxies(auth_dir=auth_dir, also_set_default=True)
-    assert bal['total_cn'] == 5
-    assert bal['updated'] == 5
-    assert bal['eligible_routes'] == 4  # US-B excluded because alive=False
-    assert all(k != 'sub-us-b' for k in bal['distribution'])
-    assert sorted(bal['distribution'].values(), reverse=True) == [2, 1, 1, 1]
-    assert bal['cn_default'] == proxyroutes.CN_BALANCED_ROUTE
+    # Proxy-only balancing excludes unreachable nodes (US-B)
+    bal_proxy_only = proxyroutes.balance_cn_realm_proxies(
+        auth_dir=auth_dir, include_direct=False, also_set_default=True,
+    )
+    assert bal_proxy_only['total_cn'] == 5
+    assert bal_proxy_only['updated'] == 5
+    assert bal_proxy_only['eligible_routes'] == 4  # US-B excluded because alive=False
+    assert all(k != 'sub-us-b' for k in bal_proxy_only['distribution'])
+    assert sorted(bal_proxy_only['distribution'].values(), reverse=True) == [2, 1, 1, 1]
+    assert bal_proxy_only['cn_default'] == proxyroutes.CN_BALANCED_ROUTE
     assert json.loads(gl_file.read_text(encoding='utf-8'))['proxy'] == ''
 
+    # Including server __direct__ expands eligible pool to 5 (1 account each)
+    bal = proxyroutes.balance_cn_realm_proxies(
+        auth_dir=auth_dir, include_direct=True, also_set_default=True,
+    )
+    assert bal['eligible_routes'] == 5
+    assert config.DIRECT_ROUTE in bal['distribution']
+    assert sorted(bal['distribution'].values()) == [1, 1, 1, 1, 1]
+
     # Re-running when already balanced moves 0 accounts
-    bal2 = proxyroutes.balance_cn_realm_proxies(auth_dir=auth_dir, also_set_default=False)
+    bal2 = proxyroutes.balance_cn_realm_proxies(auth_dir=auth_dir, include_direct=True, also_set_default=False)
     assert bal2['updated'] == 0
 
-    # New account default resolution picks least-loaded route (count == 1)
+    # New account default resolution picks least-loaded route
     picked = proxyroutes.get_cn_default_proxy(auth_dir=auth_dir, resolve_balanced=True)
     assert bal['distribution'][picked] == 1
